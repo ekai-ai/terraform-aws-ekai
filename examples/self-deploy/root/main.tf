@@ -1,34 +1,16 @@
 # ──────────────────────────────────────────────────────────────────────────────
-# examples/self-deploy/root — the actual state-holding root config for the
-# "infra" module (../../.. = the repo root — bootstrap+cluster+platform,
-# combined into one apply). This is what scripts/self-deploy.sh runs
-# `terraform init`/`apply` against; the repo root itself is a pure module now
-# (no backend block — see ../../../providers.tf) and cannot be applied
-# directly.
+# examples/self-deploy/root: the state-holding root config for the repo root
+# module (bootstrap+cluster+platform). scripts/self-deploy.sh applies this.
 #
-# required_providers here matches ../../../providers.tf's exactly — the repo
-# root module already declares (and configures) these providers internally,
-# but re-declaring the same versions at the true root pins them at the entry
-# point too, which is what actually determines what `terraform init`
-# installs and locks in .terraform.lock.hcl.
+# required_providers repeats ../../../providers.tf's versions: the true root
+# decides what `terraform init` installs and locks.
 # ──────────────────────────────────────────────────────────────────────────────
 
 terraform {
   required_version = ">= 1.9"
 
-  # Partial backend config — provide per-environment via -backend-config flag.
-  # Example:
-  #   terraform init -backend-config=../../../env/backend-<env>.tfbackend
-  #
-  # The S3 state bucket MUST exist before terraform init can succeed.
-  # Create it first with: scripts/init-state-backend.sh <env> (from the repo
-  # root — it writes backend files into env/, not here).
-  #
-  # This is one of TWO separate states in this repo — this one holds
-  # bootstrap+cluster+platform ("combined"); examples/self-deploy/cicd/ holds
-  # its own, reading this state's outputs via `data "terraform_remote_state"`
-  # (inside the cicd module itself). See scripts/init-state-backend.sh for
-  # the exact key each gets.
+  # Partial config: terraform init -backend-config=../../../env/backend-<env>.tfbackend
+  # The bucket must exist first (scripts/init-state-backend.sh <env>).
   backend "s3" {}
 
   required_providers {
@@ -63,6 +45,18 @@ terraform {
   }
 }
 
+# tls.source = "file": the settings file names the certificate files,
+# relative to the repo root (where env/ is) unless absolute -- not to this
+# directory, which is where Terraform runs. A missing file becomes null here
+# and fails the plan in the bootstrap module instead, so a destroy still works
+# after the files are gone.
+locals {
+  tls_files = var.tls.source == "file" ? {
+    for k, p in { cert = var.tls.cert_file, key = var.tls.key_file, chain = var.tls.chain_file } :
+    k => startswith(pathexpand(p), "/") ? pathexpand(p) : "${path.module}/../../../${p}" if try(trimspace(p), "") != ""
+  } : {}
+}
+
 module "infra" {
   source = "../../.."
 
@@ -79,6 +73,7 @@ module "infra" {
   vpc_cidr                         = var.vpc_cidr
   public_subnet_cidrs              = var.public_subnet_cidrs
   private_subnet_cidrs             = var.private_subnet_cidrs
+  network                          = var.network
   cluster_version                  = var.cluster_version
   node_min_size                    = var.node_min_size
   mode_max_size                    = var.mode_max_size
@@ -116,4 +111,15 @@ module "infra" {
   neo4j_memory_limit               = var.neo4j_memory_limit
   neo4j_cpu_request                = var.neo4j_cpu_request
   neo4j_cpu_limit                  = var.neo4j_cpu_limit
+  # Each source gets only its own settings: an ARN left in the settings file
+  # after switching to another source is ignored, not passed on.
+  tls = {
+    source              = var.tls.source
+    acm_certificate_arn = var.tls.source == "acm_arn" ? var.tls.acm_certificate_arn : null
+  }
+  tls_certificate = var.tls.source == "file" ? {
+    certificate_pem       = try(file(local.tls_files.cert), null)
+    private_key_pem       = try(file(local.tls_files.key), null)
+    certificate_chain_pem = try(file(local.tls_files.chain), null)
+  } : null
 }

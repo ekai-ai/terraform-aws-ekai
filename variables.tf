@@ -1,56 +1,18 @@
 # ──────────────────────────────────────────────────────────────────────────────
-# Root variables — bootstrap + cluster + platform only (the cicd submodule is
-# a separate apply/state at ../cicd/ — see main.tf's file header for why).
-# Union of those 3 layers' variables.tf files from the original multi-state
-# codebase (01-bootstrap, 02-cluster, 03-platform). Variables the cicd
-# submodule needs are declared again in ../cicd/variables.tf — this repo has
-# 2 separate Terraform configs, each reading the SAME env/<env>.tfvars file
-# (exactly like the original 4-layer design, where one tfvars file already
-# served all 4 layers; Terraform simply ignores tfvars keys a given config
-# doesn't declare a variable for).
+# Root variables: bootstrap + cluster + platform. ../cicd/variables.tf declares
+# the ones cicd needs again; both configs read the same env/<env>.tfvars, and
+# Terraform ignores keys a config doesn't declare.
 #
-# Variables shared across layers with the SAME meaning (region, env, dns_zone,
-# eks_cluster_name, cicd_provider, secrets_name, customer_secret_name,
-# argocd_ingress_host, route53_zone_id) are declared ONCE here and passed into
-# every module block that needs them — see main.tf. The ones also needed
-# directly by ../cicd/ (region, env, dns_zone, secrets_name,
-# customer_secret_name, argocd_ingress_host, cicd_provider) are simply
-# declared again there too — same name, same meaning, separate Terraform
-# config, both fed by the same tfvars file.
+# Values one module produces for another (ssl_certificate_arn, ...) aren't
+# variables here: main.tf wires them module to module.
 #
-# Variables that existed in a downstream layer ONLY to receive a value already
-# produced by an upstream layer (read via `data "terraform_remote_state"` in
-# the original codebase — e.g. ssl_certificate_arn) are NOT declared here.
-# They're wired automatically module-to-module in main.tf instead; there is
-# nothing for a human to set for them. See the comment block in main.tf and
-# in each modules/<layer>/variables.tf for the full list.
-#
-# NAME COLLISION NOTE (eks_cluster_name / route53_zone_id):
-#   root var.eks_cluster_name is the BASE cluster name (e.g. "ekai-eks"), fed
-#   into module.bootstrap and module.cluster. The platform submodule also
-#   declares its OWN "eks_cluster_name" variable, but that one holds the FULL
-#   name (<base>-saas-<env>) and is wired from module.cluster.eks_cluster_name's
-#   *output* in main.tf below, never from this root variable directly — same
-#   name, narrower per-module meaning, not a real ambiguity since Terraform
-#   scopes variable names per module, but worth knowing if you're tracing a
-#   value.
-#
-#   Similarly, root var.route53_zone_id is a real user input (used by
-#   bootstrap only, and only when manage_dns_zone = false). The platform
-#   submodule also declares its own "route53_zone_id" variable, but that one
-#   is always wired from module.bootstrap.route53_zone_id's *output* (never
-#   from this root variable directly) — that output resolves to whichever
-#   zone is actually authoritative (the one Terraform just created, or the
-#   pre-existing one you passed in here). ../cicd/variables.tf does NOT
-#   redeclare route53_zone_id or ssl_certificate_arn at all — ../cicd/main.tf
-#   reads both straight from `data.terraform_remote_state.combined.outputs.*`
-#   instead, same as the original 04-cicd/main.tf read them from
-#   `data.terraform_remote_state.bootstrap.outputs.*`.
+# Same name, different meaning: the platform module's eks_cluster_name is the
+# full name (<base>-saas-<env>) and its route53_zone_id is the authoritative
+# zone, both from module outputs, never from these root variables.
 # ──────────────────────────────────────────────────────────────────────────────
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Shared across layers (also redeclared in ../cicd/variables.tf where cicd
-# needs its own copy — see note above)
+# Shared across modules (cicd needs some of these too)
 # ═══════════════════════════════════════════════════════════════════════════
 
 variable "region" {
@@ -93,12 +55,6 @@ variable "argocd_ingress_host" {
 }
 
 # ── CI/CD provider ─────────────────────────────────────────────────────────────
-# NOTE: only cicd_provider = "none" (self-service) is functional in this
-# distribution. modules/code_build, modules/github_actions_cicd, and
-# modules/amplify_frontend from the source codebase are intentionally not
-# included here (see modules/cicd/main.tf's file header) — default changed
-# from the source codebase's "codebuild" to "none" accordingly, since this
-# repo only ever ships self-service deployments.
 variable "cicd_provider" {
   description = <<-EOT
     CI/CD provider for building and pushing Docker images.
@@ -149,6 +105,122 @@ variable "private_subnet_cidrs" {
   validation {
     condition     = length(var.private_subnet_cidrs) == length(var.public_subnet_cidrs)
     error_message = "private_subnet_cidrs and public_subnet_cidrs must have the same number of entries. The ALB (ArgoCD, app ingress) only ever attaches to public_subnet_cidrs' AZs; if private_subnet_cidrs spans more AZs than that, nodes/pods can land in an AZ the ALB has no subnet in and never receive traffic (ELB target state Target.NotInUse -> 503, even though the pod itself is healthy)."
+  }
+}
+
+variable "network" {
+  description = <<-EOT
+    Your own VPC, instead of one created from vpc_cidr and the subnet CIDRs
+    above (those are then ignored). All three or none:
+      vpc_id             -- the VPC, in `region`, with DNS resolution and DNS
+                            hostnames on.
+      private_subnet_ids -- one per AZ, at least 2 AZs, with outbound internet
+                            (NAT gateway or transit gateway). EKS nodes, RDS
+                            and EFS go here, and need enough free addresses
+                            (see README "Using your own VPC").
+      public_subnet_ids  -- one in each of those AZs, routed to an internet
+                            gateway. The internet-facing ALBs go here.
+    Nothing in your VPC is created, changed or tagged, apart from the
+    security groups, network interfaces and EKS/RDS/EFS this install adds.
+    For a new install only: changing this on an existing one replaces the
+    cluster and the database.
+  EOT
+  type = object({
+    vpc_id             = optional(string)
+    private_subnet_ids = optional(list(string), [])
+    public_subnet_ids  = optional(list(string), [])
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition = (var.network.vpc_id == null
+      ? length(var.network.private_subnet_ids) == 0 && length(var.network.public_subnet_ids) == 0
+      : length(var.network.private_subnet_ids) > 0 && length(var.network.public_subnet_ids) > 0
+    )
+    error_message = "network needs vpc_id, private_subnet_ids and public_subnet_ids together, or none of them."
+  }
+
+  validation {
+    condition     = var.network.vpc_id == null || can(regex("^vpc-([0-9a-f]{8}|[0-9a-f]{17})$", var.network.vpc_id))
+    error_message = "network.vpc_id must be a VPC ID, like vpc-0123456789abcdef0."
+  }
+
+  validation {
+    condition = alltrue([
+      for s in concat(var.network.private_subnet_ids, var.network.public_subnet_ids) : can(regex("^subnet-([0-9a-f]{8}|[0-9a-f]{17})$", s))
+    ])
+    error_message = "network.private_subnet_ids and network.public_subnet_ids must be subnet IDs, like subnet-0123456789abcdef0."
+  }
+
+  validation {
+    condition     = var.network.vpc_id == null || (length(var.network.private_subnet_ids) >= 2 && length(var.network.public_subnet_ids) >= 2)
+    error_message = "network needs at least 2 private and 2 public subnets, in different AZs: EKS and RDS both need subnets in 2 AZs."
+  }
+
+  validation {
+    condition = (
+      length(distinct(concat(var.network.private_subnet_ids, var.network.public_subnet_ids)))
+      == length(var.network.private_subnet_ids) + length(var.network.public_subnet_ids)
+    )
+    error_message = "network lists a subnet twice. Each private and public subnet must be a different subnet."
+  }
+}
+
+# ── TLS certificate ─────────────────────────────────────────────────────────
+
+variable "tls" {
+  description = <<-EOT
+    Where the certificate the ALBs serve comes from. It has to cover
+    *.<dns_zone>, or every hostname this serves (argocd, portal, backend, erd).
+      source = "acm" (default) -- ACM issues a wildcard certificate for
+               <dns_zone> and *.<dns_zone>, validated through the Route53
+               zone, and renews it itself.
+      source = "acm_arn" -- the client's certificate, already in ACM in this
+               region: acm_certificate_arn. Renewing it in ACM is enough.
+      source = "file" -- the client's PEM certificate and key, passed in
+               tls_certificate (examples/self-deploy/root reads them from
+               files) and imported into ACM. Nothing renews it: replace the
+               files and apply again. The private key is kept in Terraform
+               state.
+  EOT
+  type = object({
+    source              = optional(string, "acm")
+    acm_certificate_arn = optional(string)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = contains(["acm", "acm_arn", "file"], var.tls.source)
+    error_message = "tls.source must be \"acm\", \"acm_arn\" or \"file\"."
+  }
+
+  validation {
+    condition     = var.tls.source != "acm_arn" || can(regex("^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-f-]+$", var.tls.acm_certificate_arn))
+    error_message = "tls.source = \"acm_arn\" needs tls.acm_certificate_arn, the certificate's ARN (arn:aws:acm:<region>:<account>:certificate/<id>)."
+  }
+
+  # An ALB can only use a certificate from its own region.
+  validation {
+    condition     = var.tls.source != "acm_arn" || try(split(":", var.tls.acm_certificate_arn)[3] == var.region, true)
+    error_message = "tls.acm_certificate_arn is in a different region from region. A load balancer can only use an ACM certificate from its own region: import or request the certificate in ${var.region}."
+  }
+}
+
+variable "tls_certificate" {
+  description = "PEM content for tls.source = \"file\": the certificate (alone, or followed by its intermediate certificates), its unencrypted private key, and optionally the intermediates separately in certificate_chain_pem. Ignored for other sources."
+  type = object({
+    certificate_pem       = string
+    private_key_pem       = string
+    certificate_chain_pem = optional(string)
+  })
+  default   = null
+  sensitive = true
+
+  validation {
+    condition     = var.tls.source != "file" || var.tls_certificate != null
+    error_message = "tls.source is \"file\" but tls_certificate isn't set."
   }
 }
 
@@ -364,21 +436,25 @@ variable "neo4j_storage_class" {
 }
 
 variable "neo4j_memory_request" {
-  type    = string
-  default = "2Gi"
+  description = "Memory request for the Neo4j pod."
+  type        = string
+  default     = "2Gi"
 }
 
 variable "neo4j_memory_limit" {
-  type    = string
-  default = "4Gi"
+  description = "Memory limit for the Neo4j pod."
+  type        = string
+  default     = "4Gi"
 }
 
 variable "neo4j_cpu_request" {
-  type    = string
-  default = "500m"
+  description = "CPU request for the Neo4j pod."
+  type        = string
+  default     = "500m"
 }
 
 variable "neo4j_cpu_limit" {
-  type    = string
-  default = "2"
+  description = "CPU limit for the Neo4j pod."
+  type        = string
+  default     = "2"
 }

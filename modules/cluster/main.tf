@@ -1,8 +1,5 @@
 # ──────────────────────────────────────────────────────────────────────────────
-# Layer 02 — Cluster (IAM, EKS, RDS, OIDC provider)
-# Reads VPC from the bootstrap submodule (wired by the root module — see
-# ../../main.tf — instead of a terraform_remote_state read against
-# bootstrap's own state, since this is now one apply/one state).
+# Cluster: IAM, EKS, RDS, OIDC provider.
 # ──────────────────────────────────────────────────────────────────────────────
 
 locals {
@@ -46,17 +43,10 @@ module "node_group" {
 }
 
 # ── aws-auth ConfigMap ────────────────────────────────────────────────────────
-# This cluster's authentication_mode is CONFIG_MAP (the aws provider's default
-# when access_config isn't set) — Kubernetes RBAC access is driven entirely by
-# this ConfigMap, nothing is automatic. Without it: the node group's IAM role
-# can't join the cluster (nodes stay NotReady forever), and whichever IAM
-# identity is running Terraform gets "Unauthorized" on every kubernetes/helm/
-# kubectl resource in this and every later layer (03-platform, 04-cicd, and
-# modules/rds's db-init job right below this in the same apply) — exactly the
-# failure this fixes. data.aws_caller_identity.current.arn captures whoever's
-# actually running `terraform apply` (the self-deploy.sh-created
-# ekai-terraform-<env> user, in the self-service flow) instead of hardcoding
-# a specific identity.
+# authentication_mode is CONFIG_MAP (the default without access_config), so
+# nothing is automatic: without this the nodes never join, and the identity
+# running Terraform gets "Unauthorized" on every kubernetes/helm/kubectl
+# resource, modules/rds's db-init job included.
 resource "kubernetes_config_map_v1_data" "aws_auth" {
   force = true
 
@@ -73,11 +63,8 @@ resource "kubernetes_config_map_v1_data" "aws_auth" {
         groups   = ["system:bootstrappers", "system:nodes"]
       }
     ])
-    # mapUsers (not mapRoles) is correct for self-deploy.sh's flow -- it
-    # authenticates as a plain IAM user. Running terraform as an assumed
-    # role (SSO, GitHub Actions OIDC, etc.) instead would need the
-    # underlying role ARN in mapRoles here, not the STS session ARN this
-    # data source returns.
+    # mapUsers: self-deploy.sh runs as an IAM user. An assumed role would
+    # need its role ARN in mapRoles, not the STS session ARN returned here.
     mapUsers = yamlencode([
       {
         userarn  = data.aws_caller_identity.current.arn
@@ -97,9 +84,8 @@ module "amazon_cloudwatch_addon" {
   depends_on       = [module.node_group]
 }
 
-# ── EBS CSI driver addon — required for any PVC (e.g. ERD's workspace volume)
-# to actually provision storage. Needs the OIDC provider registered below, so
-# this must come after that resource.
+# ── EBS CSI driver addon — needed for any PVC to provision storage ───────────
+# Needs the OIDC provider registered below.
 module "ebs_csi_driver" {
   source           = "../ebs_csi_driver"
   env              = var.env
@@ -109,10 +95,8 @@ module "ebs_csi_driver" {
   depends_on       = [aws_iam_openid_connect_provider.eks]
 }
 
-# ERD's shared workspace is mounted via EFS, not an EBS-backed PVC -- avoids
-# the single-node-attach limit that deadlocks any rollout where
-# erd/erd-worker/document-worker/profile-worker land on different nodes
-# (confirmed live on the GCP side with the equivalent GCS FUSE fix).
+# EFS, not EBS, for ERD's shared workspace: an EBS volume attaches to one node,
+# which deadlocks rollouts that spread the ERD workers across nodes.
 module "efs_csi_driver" {
   source           = "../efs_csi_driver"
   env              = var.env
@@ -126,7 +110,7 @@ module "efs_csi_driver" {
 module "rds" {
   source                  = "../rds"
   vpc_id                  = var.vpc_id
-  vpc_cidr                = var.vpc_cidr
+  ingress_cidrs           = var.workload_cidrs
   private_subnet_ids      = var.private_subnet_ids
   db_instance_class       = var.db_instance_class
   engine_version          = var.engine_version
@@ -137,15 +121,14 @@ module "rds" {
   env                     = var.env
   secrets_name            = local.secrets_name
   self_service            = local.self_service
-  # kubernetes_config_map_v1_data.aws_auth must exist first -- module.rds's
-  # own kubernetes_namespace/kubernetes_job resources are Unauthorized
-  # without it (CONFIG_MAP auth mode grants nothing automatically).
+  # Without the aws-auth mapping, module.rds's Kubernetes resources are
+  # Unauthorized.
   depends_on = [module.node_group, kubernetes_config_map_v1_data.aws_auth]
 }
 
 # ── OIDC Provider — registered in IAM for IRSA (ALB controller, ESO, etc.) ───
-# EKS creates the issuer endpoint automatically; this resource registers it in
-# IAM so aws_iam_role trust policies can use sts:AssumeRoleWithWebIdentity.
+# EKS creates the issuer; registering it in IAM lets role trust policies use
+# sts:AssumeRoleWithWebIdentity.
 data "tls_certificate" "eks_oidc" {
   url        = module.eks.oidc_issuer
   depends_on = [module.eks]

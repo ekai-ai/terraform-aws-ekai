@@ -29,8 +29,16 @@ override.tf.json
 .DS_Store
 
 # Only customer.tfvars (the template, no real values) is tracked. Every
-# env/<name>.tfvars created from it is local-only and gitignored — client
+# env/<name>.tfvars or env/<name>.tfvars.json is local-only and gitignored — client
 # deployments have ended up with real secrets in secret_value_overrides
 # (e.g. EKAI_DEPLOY_TOKEN), which must never land in this public repo.
 env/*.tfvars
+env/*.tfvars.json
 !env/customer.tfvars
+
+# A certificate and key for tls.source = "file" (the README's example uses
+# certs/). Private keys must never land in this public repo.
+certs/
+env/*-tls/
+*.key
+*.pem

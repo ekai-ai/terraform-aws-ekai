@@ -40,3 +40,29 @@ variable "eks_cluster_name" {
   description = "Base EKS cluster name — used to tag subnets for ALB/ELB discovery"
   type        = string
 }
+
+variable "tls" {
+  description = "Where the certificate comes from -- see the root module's variable of the same name."
+  type = object({
+    source              = optional(string, "acm")
+    acm_certificate_arn = optional(string)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = contains(["acm", "acm_arn", "file"], var.tls.source)
+    error_message = "tls.source must be \"acm\", \"acm_arn\" or \"file\"."
+  }
+}
+
+variable "tls_certificate" {
+  description = "tls.source = \"file\" only: the PEM certificate (alone or followed by its intermediates), its unencrypted private key, and optionally the intermediates separately."
+  type = object({
+    certificate_pem       = string
+    private_key_pem       = string
+    certificate_chain_pem = optional(string)
+  })
+  default   = null
+  sensitive = true
+}

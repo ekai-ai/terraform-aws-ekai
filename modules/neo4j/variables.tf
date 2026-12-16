@@ -1,46 +1,54 @@
 variable "namespace" {
-  type    = string
-  default = "neo4j"
+  description = "Kubernetes namespace for Neo4j."
+  type        = string
+  default     = "neo4j"
 }
 
 variable "chart_version" {
-  type    = string
-  default = "5.26.0"
+  description = "Neo4j Helm chart version."
+  type        = string
+  default     = "5.26.0"
 }
 
 variable "neo4j_password" {
-  type      = string
-  default   = ""
-  sensitive = true
+  description = "Password for the neo4j user. Empty generates a random one."
+  type        = string
+  default     = ""
+  sensitive   = true
 }
 
 variable "storage_size" {
-  type    = string
-  default = "20Gi"
+  description = "PVC size for Neo4j's data volume."
+  type        = string
+  default     = "20Gi"
 }
 
 variable "storage_class" {
-  description = "PVC storage class — \"gp3\" (provisioned by the EBS CSI driver addon in 02-cluster)."
+  description = "StorageClass for the Neo4j PVC (provisioned by the EBS CSI driver addon in the cluster submodule)."
   type        = string
   default     = "gp3"
 }
 
 variable "memory_request" {
-  type    = string
-  default = "2Gi"
+  description = "Memory request for the Neo4j pod."
+  type        = string
+  default     = "2Gi"
 }
 
 variable "memory_limit" {
-  type    = string
-  default = "4Gi"
+  description = "Memory limit for the Neo4j pod."
+  type        = string
+  default     = "4Gi"
 }
 
 variable "cpu_request" {
-  type    = string
-  default = "500m"
+  description = "CPU request for the Neo4j pod."
+  type        = string
+  default     = "500m"
 }
 
 variable "cpu_limit" {
-  type    = string
-  default = "2"
+  description = "CPU limit for the Neo4j pod."
+  type        = string
+  default     = "2"
 }

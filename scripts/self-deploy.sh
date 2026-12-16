@@ -3,46 +3,31 @@
 # self-deploy.sh  —  AWS self-deployment, made easy
 #
 # Usage:  ./scripts/self-deploy.sh <ENV>
-#   ENV   environment name — must have a matching env/<ENV>.tfvars
-#         (e.g. dev, qa, staging, test, client1)
+#   ENV   environment name — must have matching settings in
+#         env/<ENV>.tfvars.json or env/<ENV>.tfvars (e.g. dev, qa, staging)
 #
-# What it does, in plain terms:
-#   1. Creates the scoped IAM user Terraform needs (not admin/root access)
-#   2. Generates strong passwords for you (or accepts your own)
-#   3. Creates the AWS Secrets Manager secrets Terraform reads at deploy time
-#   4. Updates env/<ENV>.tfvars with the new ArgoCD password hash
-#   5. Saves everything it generated to a local file (chmod 600) so nothing
-#      is lost — you copy that into your password manager, then delete it
-#   6. Optionally runs the actual Terraform deploy — 2 applies (repo root,
-#      then cicd/; down from 4 separate layers in the original design, but
-#      not all the way to 1 — see cicd/main.tf's file header for why),
-#      after one clear confirmation, since that step creates real cloud
-#      resources and costs money
+#   0. Runs preflight.sh (read-only checks) and stops if any fail
+#   1. Creates the scoped IAM user Terraform runs as
+#   2. Generates passwords (or takes yours)
+#   3. Creates the Secrets Manager secrets Terraform reads
+#   4. Writes the ArgoCD password hash into the env's settings
+#   5. Saves what it generated to .self-deploy/ (chmod 600)
+#   6. Optionally, after a confirmation, runs both applies (root, then cicd)
 #
-# You do NOT need to know Terraform, IAM policies, or bcrypt to run this.
-# Everything it creates is idempotent — safe to re-run if it fails partway.
+# Safe to re-run if it fails partway.
 #
-# Requires: aws cli, htpasswd, openssl, jq, dig, terraform. The identity aws cli
-#           is configured with only needs permission to manage one IAM user
-#           and two IAM policies -- see ../PERMISSIONS.md for the exact
-#           policy, not full account admin.
+# Requires: aws cli, htpasswd, openssl, jq, dig, terraform. Your own AWS
+# identity only needs what ../PERMISSIONS.md lists.
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# --skip-dns-wait: for non-interactive callers (e.g. ekai-deployer/install.sh).
-# Unlike GCP's own --skip-dns-wait, this does NOT proceed to the full apply
-# afterward -- AWS's aws_acm_certificate_validation blocks that same apply
-# synchronously until DNS validation succeeds (GCP's cert-manager reconciles
-# its Certificate resource asynchronously instead, so skipping GCP's wait is
-# safe to fall through from; skipping AWS's wait and falling through would
-# just hang on that resource same as before this flag existed). Instead:
-# create the zone, print its nameservers, and exit -- re-running this same
-# command once delegation has propagated picks up from there (the zone
-# already exists, so that step is a fast no-op) and proceeds through the
-# full apply normally.
+# --skip-dns-wait, for non-interactive callers: creates the zone, prints its
+# nameservers and exits. It can't go on to the full apply, because
+# aws_acm_certificate_validation blocks it until delegation is done; re-run
+# once it is.
 SKIP_DNS_WAIT=0
 args=()
 for arg in "$@"; do
@@ -51,38 +36,43 @@ for arg in "$@"; do
     *) args+=("$arg") ;;
   esac
 done
-set -- "${args[@]}"
+set -- ${args[@]+"${args[@]}"}
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 [--skip-dns-wait] <ENV>"
-  echo "  ENV              must have a matching env/<ENV>.tfvars (e.g. dev, qa, staging, test, client1)"
+  echo "  ENV              must have settings in env/<ENV>.tfvars.json or env/<ENV>.tfvars (e.g. dev, qa, staging)"
   echo "  --skip-dns-wait  create the Route53 zone and print its nameservers, then exit instead of"
   echo "                   waiting for delegation -- re-run the same command once it's done"
   exit 1
 fi
 ENV="$1"
-TFVARS="${REPO_ROOT}/env/${ENV}.tfvars"
 
-if [[ ! -f "${TFVARS}" ]]; then
-  echo "ERROR: ${TFVARS} not found."
-  echo "Create env/${ENV}.tfvars first (with a 'pipelines' block for the services you want)."
-  exit 1
-fi
+# Read-only: settings, tools, AWS login. Stops here, before anything is
+# created, if any of it fails.
+"${SCRIPT_DIR}/preflight.sh" "${ENV}"
+echo
 
-for bin in aws htpasswd openssl jq dig terraform; do
-  command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: '$bin' is required but not installed."; exit 1; }
-done
+# shellcheck source=lib/config.sh
+source "${SCRIPT_DIR}/lib/config.sh"
+# shellcheck source=lib/tls.sh
+source "${SCRIPT_DIR}/lib/tls.sh"
+cfg_load "${ENV}"
+TFVARS="${CFG_FILE}"
+VAR_FILE=$(cfg_var_file)
 
 echo "════════════════════════════════════════════════════════════════"
 echo " Ekai AWS self-deploy — environment: ${ENV}"
 echo "════════════════════════════════════════════════════════════════"
 echo
 
-REGION=$(grep -E '^region[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/')
-[[ -z "${REGION}" ]] && { echo "ERROR: could not read 'region' from ${TFVARS}"; exit 1; }
+REGION=$(cfg_get region)
 echo "==> Region: ${REGION}"
+# The settings' env value: Terraform names the cluster, the app's bucket and
+# the secrets after it. ENV, the file name, names only the IAM user, its
+# policies and the files under env/.
+ENV_VALUE=$(cfg_get env)
 
-CICD_PROVIDER=$(grep -E '^cicd_provider[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/')
+CICD_PROVIDER=$(cfg_get cicd_provider)
 if [[ "${CICD_PROVIDER}" == "none" ]]; then
   echo "==> cicd_provider = \"none\" (self-service) — the cluster/platform"
   echo "    submodules generate RDS/ArgoCD credentials directly, no master secret needed."
@@ -112,8 +102,11 @@ echo "# Generated by self-deploy.sh for env=${ENV} — copy into your password m
 # ── Step 1 — IAM user + scoped policies ───────────────────────────────────────
 echo "──── Step 1/4: IAM user ────────────────────────────────────────────"
 USER_NAME="ekai-terraform-${ENV}"
-INFRA_POLICY_NAME="ekai-terraform-policy-infra"
-CICD_POLICY_NAME="ekai-terraform-policy-cicd"
+# Per env: the cicd policy names this env's own S3 bucket. Older envs used
+# the shared ekai-terraform-policy-infra/-cicd, which a re-run detaches.
+INFRA_POLICY_NAME="ekai-terraform-policy-infra-${ENV}"
+CICD_POLICY_NAME="ekai-terraform-policy-cicd-${ENV}"
+LEGACY_POLICY_NAMES="ekai-terraform-policy-infra ekai-terraform-policy-cicd"
 INFRA_ARN="arn:aws:iam::${ACCOUNT_ID}:policy/${INFRA_POLICY_NAME}"
 CICD_ARN="arn:aws:iam::${ACCOUNT_ID}:policy/${CICD_POLICY_NAME}"
 
@@ -220,20 +213,52 @@ cat > "${POLICY_DIR}/infra.json" <<'POLICY'
 }
 POLICY
 
-# ApplicationSecrets below assumes every secret name this script or Terraform
-# creates contains the substring "ekai" somewhere (true for both the old
-# per-service "<env>-ekai-<service>" convention and the self-service default
-# "ekai-customer") — if a client renames customer_secret_name to something
-# with no "ekai" in it, widen that pattern to match.
+# ── The client's own VPC (network.vpc_id) ───────────────────────────────────
+# No VPC create/delete rights; security group and ENI writes only inside that
+# VPC, load balancer deletes only on this cluster's. PERMISSIONS.md "Your own
+# VPC" explains each statement.
+CLIENT_VPC_ID=$(cfg_get network.vpc_id)
+if [[ -n "${CLIENT_VPC_ID}" ]]; then
+  CLUSTER_FULL_NAME="$(cfg_get eks_cluster_name)-saas-${ENV_VALUE}"
+  # VPCNetworking and LoadBalancerCleanup become read-only (Describe*, the
+  # wildcard because IAM caps a policy at 6144 characters); the statements
+  # after them add back the writes that are needed, scoped.
+  jq --arg vpc "arn:aws:ec2:${REGION}:ACCOUNT_ID:vpc/${CLIENT_VPC_ID}" \
+    --arg ec2 "arn:aws:ec2:${REGION}:ACCOUNT_ID" --arg cluster "${CLUSTER_FULL_NAME}" '
+    .Statement |= map(
+      if .Sid == "VPCNetworking" then .Sid = "VPCRead" | .Action = ["ec2:Describe*"]
+      elif .Sid == "LoadBalancerCleanup" then .Sid = "LBRead" | .Action = ["elasticloadbalancing:Describe*"]
+      else . end
+    ) + [
+      { Sid: "SGCreate", Effect: "Allow", Action: "ec2:CreateSecurityGroup",
+        Resource: [$vpc, "\($ec2):security-group/*"] },
+      { Sid: "SGTagOnCreate", Effect: "Allow", Action: "ec2:CreateTags", Resource: "\($ec2):security-group/*",
+        Condition: { StringEquals: { "ec2:CreateAction": "CreateSecurityGroup" } } },
+      { Sid: "SGInClientVPC", Effect: "Allow", Action: [
+          "ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress",
+          "ec2:RevokeSecurityGroupIngress", "ec2:RevokeSecurityGroupEgress",
+          "ec2:DeleteSecurityGroup", "ec2:CreateTags"
+        ], Resource: "\($ec2):security-group/*", Condition: { ArnEquals: { "ec2:Vpc": $vpc } } },
+      { Sid: "ENICreate", Effect: "Allow", Action: "ec2:CreateNetworkInterface", Resource: "\($ec2):network-interface/*" },
+      { Sid: "ENIInClientVPC", Effect: "Allow", Action: ["ec2:CreateNetworkInterface", "ec2:DeleteNetworkInterface"],
+        Resource: ["\($ec2):subnet/*", "\($ec2):security-group/*", "\($ec2):network-interface/*"],
+        Condition: { ArnEquals: { "ec2:Vpc": $vpc } } },
+      { Sid: "LBCleanupThisCluster", Effect: "Allow", Action: [
+          "elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:DeleteTargetGroup",
+          "elasticloadbalancing:DeleteListener"
+        ], Resource: "*", Condition: { StringEquals: { "aws:ResourceTag/elbv2.k8s.aws/cluster": $cluster } } }
+    ]' "${POLICY_DIR}/infra.json" > "${POLICY_DIR}/infra.client-vpc.json"
+  mv "${POLICY_DIR}/infra.client-vpc.json" "${POLICY_DIR}/infra.json"
+  echo "==> network.vpc_id is set: ${INFRA_POLICY_NAME} gets no VPC create/delete rights, and"
+  echo "    security group / network interface changes only inside ${CLIENT_VPC_ID}."
+fi
+
+# ApplicationSecrets needs "ekai" in every secret name: widen it if
+# customer_secret_name doesn't have it.
 #
-# ApplicationFileStorage wildcards s3:* -- aws_s3_bucket's refresh reads a
-# long tail of per-bucket sub-resource APIs (ACL, CORS, logging, lifecycle,
-# website, replication, object lock, tagging, ...), each its own AccessDenied
-# if missing, so granular actions turn into permanent whack-a-mole. Safe to
-# wildcard only because Resource is the EXACT bucket name the cicd submodule's
-# Terraform hardcodes (ekai-<env>-<account_id>) -- NOT a "ekai-*" glob, which would also
-# match "ekai-terraform-state-*" and hand this identity full S3 control over
-# the Terraform state bucket.
+# ApplicationFileStorage is s3:* because aws_s3_bucket's refresh reads many
+# sub-resource APIs. Safe only because Resource is the exact bucket name: an
+# "ekai-*" glob would also cover the Terraform state buckets.
 cat > "${POLICY_DIR}/cicd.json" <<'POLICY'
 {
   "Version": "2012-10-17",
@@ -257,7 +282,7 @@ cat > "${POLICY_DIR}/cicd.json" <<'POLICY'
     { "Sid": "FrontendHosting", "Effect": "Allow", "Action": [ "amplify:*" ], "Resource": "*" },
     { "Sid": "DNSandCerts", "Effect": "Allow", "Action": [
         "route53:*",
-        "acm:RequestCertificate","acm:DescribeCertificate","acm:DeleteCertificate",
+        "acm:RequestCertificate","acm:ImportCertificate","acm:DescribeCertificate","acm:DeleteCertificate",
         "acm:GetCertificate","acm:ListCertificates","acm:ListTagsForCertificate",
         "acm:AddTagsToCertificate","acm:RemoveTagsFromCertificate"
       ], "Resource": "*" },
@@ -274,7 +299,7 @@ cat > "${POLICY_DIR}/cicd.json" <<'POLICY'
         "s3:GetBucketPublicAccessBlock","s3:PutBucketPublicAccessBlock",
         "s3:GetObject","s3:PutObject","s3:DeleteObject",
         "s3:GetObjectVersion","s3:DeleteObjectVersion","s3:ListBucketVersions"
-      ], "Resource": [ "arn:aws:s3:::ekai-terraform-state-*", "arn:aws:s3:::ekai-terraform-state-*/*" ] },
+      ], "Resource": [ "arn:aws:s3:::STATE_BUCKET", "arn:aws:s3:::STATE_BUCKET/*" ] },
     { "Sid": "ApplicationFileStorage", "Effect": "Allow", "Action": [ "s3:*" ],
       "Resource": [ "arn:aws:s3:::ekai-ENV_NAME-ACCOUNT_ID", "arn:aws:s3:::ekai-ENV_NAME-ACCOUNT_ID/*" ] },
     { "Sid": "ApplicationSecrets", "Effect": "Allow", "Action": [
@@ -294,12 +319,13 @@ cat > "${POLICY_DIR}/cicd.json" <<'POLICY'
 POLICY
 
 sed -i.bak "s/ACCOUNT_ID/${ACCOUNT_ID}/g" "${POLICY_DIR}/infra.json" && rm -f "${POLICY_DIR}/infra.json.bak"
-sed -i.bak "s/ACCOUNT_ID/${ACCOUNT_ID}/g; s/ENV_NAME/${ENV}/g" "${POLICY_DIR}/cicd.json" && rm -f "${POLICY_DIR}/cicd.json.bak"
+# Only this env's state bucket: it also holds the settings copy and, with
+# tls.source = "file", the private key.
+STATE_BUCKET=$(cfg_bucket "${ENV_VALUE}" "${REGION}" "${ACCOUNT_ID}")
+sed -i.bak "s/STATE_BUCKET/${STATE_BUCKET}/g; s/ACCOUNT_ID/${ACCOUNT_ID}/g; s/ENV_NAME/${ENV_VALUE}/g" "${POLICY_DIR}/cicd.json" && rm -f "${POLICY_DIR}/cicd.json.bak"
 
-# "Already exists" alone isn't enough to skip -- this script's own embedded
-# policy documents change over time (e.g. a missing action discovered later),
-# and an existing customer's live policy needs those fixes to actually reach
-# their account. Compare documents and publish a new version when they drift.
+# The documents above change between releases, so an existing policy gets a
+# new version when it differs.
 for pair in "${INFRA_POLICY_NAME}:${POLICY_DIR}/infra.json" "${CICD_POLICY_NAME}:${POLICY_DIR}/cicd.json"; do
   PNAME="${pair%%:*}"; PFILE="${pair#*:}"
   PARN="arn:aws:iam::${ACCOUNT_ID}:policy/${PNAME}"
@@ -337,18 +363,24 @@ aws iam attach-user-policy --user-name "${USER_NAME}" --policy-arn "${INFRA_ARN}
 aws iam attach-user-policy --user-name "${USER_NAME}" --policy-arn "${CICD_ARN}"
 echo "==> Policies attached to ${USER_NAME}."
 
-# AWS never returns an existing key's secret again, and this script truncates
-# SECRETS_FILE on every run — so a previously created key's secret is always
-# unrecoverable by the time this runs a second time. Reusing "whatever's
-# ambient" instead of this exact user is not a safe fallback: EKS clusters
-# created with authentication_mode = CONFIG_MAP (this codebase's default,
-# see the cluster submodule's kubernetes_config_map_v1_data.aws_auth) grant
-# automatic access ONLY to the IAM identity that created the cluster. Any
-# other identity — including the operator's own default AWS credentials —
-# gets "Unauthorized" on every Kubernetes/Helm resource in this same apply.
-# So: always mint a fresh key for USER_NAME and deactivate old ones, rather
-# than ever falling back to ambient credentials.
-mapfile -t EXISTING_KEYS < <(aws iam list-access-keys --user-name "${USER_NAME}" --query 'sort_by(AccessKeyMetadata, &CreateDate)[].AccessKeyId' --output text | tr '\t' '\n')
+# NoSuchEntity: not attached.
+for LEGACY in ${LEGACY_POLICY_NAMES}; do
+  if DETACH_ERR=$(aws iam detach-user-policy --user-name "${USER_NAME}" --policy-arn "arn:aws:iam::${ACCOUNT_ID}:policy/${LEGACY}" 2>&1); then
+    echo "==> Detached the old shared policy ${LEGACY} from ${USER_NAME} (replaced by ${LEGACY}-${ENV})."
+  elif [[ "${DETACH_ERR}" != *NoSuchEntity* ]]; then
+    echo "⚠ Couldn't detach the old shared policy ${LEGACY} from ${USER_NAME}: ${DETACH_ERR}"
+    echo "  Not a problem for this deploy -- the user just keeps it until it's detached."
+  fi
+done
+
+# Always a fresh key for this user: AWS never shows an old key's secret
+# again, and with CONFIG_MAP auth only the identity that created the cluster
+# has Kubernetes access, so other credentials would get "Unauthorized".
+# A loop, not mapfile: macOS ships bash 3.2.
+EXISTING_KEYS=()
+while IFS= read -r key; do
+  if [[ -n "${key}" ]]; then EXISTING_KEYS+=("${key}"); fi
+done < <(aws iam list-access-keys --user-name "${USER_NAME}" --query 'sort_by(AccessKeyMetadata, &CreateDate)[].AccessKeyId' --output text | tr '\t' '\n')
 if [[ ${#EXISTING_KEYS[@]} -ge 2 ]]; then
   echo "==> ${USER_NAME} already has 2 access keys (AWS's max) — deleting the oldest (${EXISTING_KEYS[0]}) to make room."
   aws iam delete-access-key --user-name "${USER_NAME}" --access-key-id "${EXISTING_KEYS[0]}"
@@ -365,7 +397,7 @@ TF_AWS_SECRET_ACCESS_KEY=$(echo "${AK_JSON}" | jq -r .AccessKey.SecretAccessKey)
 } >> "${SECRETS_FILE}"
 echo "==> Access key created: ${TF_AWS_ACCESS_KEY_ID} (secret saved to ${SECRETS_FILE})"
 
-for OLD_KEY in "${EXISTING_KEYS[@]}"; do
+for OLD_KEY in ${EXISTING_KEYS[@]+"${EXISTING_KEYS[@]}"}; do
   echo "==> Deactivating previous access key ${OLD_KEY} (its secret is no longer known to this script)."
   aws iam update-access-key --user-name "${USER_NAME}" --access-key-id "${OLD_KEY}" --status Inactive
 done
@@ -395,7 +427,14 @@ else
   } >> "${SECRETS_FILE}"
 
   echo "==> Updating argocd_admin_password_hashed in ${TFVARS}..."
-  sed -i.bak "s|^argocd_admin_password_hashed.*|argocd_admin_password_hashed = \"${ARGOCD_HASH}\"|" "${TFVARS}" && rm -f "${TFVARS}.bak"
+  # Only where the setting is already there, in either format.
+  if [[ "${TFVARS}" == *.json ]]; then
+    # mktemp's file is 600, like the settings should be: they hold secrets.
+    TFVARS_TMP=$(mktemp "${TFVARS}.XXXXXX")
+    jq --arg h "${ARGOCD_HASH}" 'if has("argocd_admin_password_hashed") then .argocd_admin_password_hashed = $h else . end' "${TFVARS}" > "${TFVARS_TMP}" && mv "${TFVARS_TMP}" "${TFVARS}"
+  else
+    sed -i.bak "s|^argocd_admin_password_hashed.*|argocd_admin_password_hashed = \"${ARGOCD_HASH}\"|" "${TFVARS}" && rm -f "${TFVARS}.bak"
+  fi
 fi
 echo
 
@@ -406,7 +445,7 @@ if [[ "${CICD_PROVIDER}" == "none" ]]; then
   echo "    per-service secrets. The cluster/platform/cicd submodules generate and"
   echo "    create everything they need directly. Skipping this step entirely."
 else
-  MASTER_SECRET="${ENV}-ekai-db-credentials"
+  MASTER_SECRET="${ENV_VALUE}-ekai-db-credentials"
 
   if aws secretsmanager describe-secret --secret-id "${MASTER_SECRET}" --region "${REGION}" >/dev/null 2>&1; then
     echo "==> ${MASTER_SECRET} already exists — not overwriting (it may already be in use)."
@@ -428,7 +467,7 @@ else
   fi
 
   for SVC in ekai-backend ekai-erd ekai-profile; do
-    SNAME="${ENV}-${SVC}"
+    SNAME="${ENV_VALUE}-${SVC}"
     if aws secretsmanager describe-secret --secret-id "${SNAME}" --region "${REGION}" >/dev/null 2>&1; then
       echo "==> ${SNAME} already exists — skipping."
     else
@@ -451,10 +490,10 @@ if [[ ! "${CONFIRM}" =~ ^[Yy]$ ]]; then
   echo "  ${SCRIPT_DIR}/init-state-backend.sh ${ENV}"
   echo "  cd ${REPO_ROOT}/examples/self-deploy/root"
   echo "  terraform init -backend-config=../../../env/backend-${ENV}.tfbackend"
-  echo "  terraform apply -var-file=../../../env/${ENV}.tfvars"
+  echo "  terraform apply -var-file=${VAR_FILE}"
   echo "  cd ../cicd"
   echo "  terraform init -backend-config=../../../env/backend-${ENV}-cicd.tfbackend"
-  echo "  terraform apply -var-file=../../../env/${ENV}.tfvars"
+  echo "  terraform apply -var-file=${VAR_FILE}"
   echo "(use the AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY values in ${SECRETS_FILE} if a new key was created above)"
   echo
   echo "Generated secrets are saved at: ${SECRETS_FILE}"
@@ -485,12 +524,8 @@ export AWS_SECRET_ACCESS_KEY="${TF_AWS_SECRET_ACCESS_KEY}"
 echo "==> Initializing state backend..."
 "${SCRIPT_DIR}/init-state-backend.sh" "${ENV}"
 
-# One-time, idempotent: state written before the kubectl provider moved from
-# the unmaintained gavinbunney/kubectl to its maintained alekc/kubectl fork
-# still names the old provider. A no-op on already-migrated state. Skipped
-# when the state has no resources yet (a new env): state subcommands exit 1
-# with "No state file was found!" there, and set -e would end the script.
-# Run from the config directory, right after its terraform init.
+# Older state names gavinbunney/kubectl. Skipped on empty state: state
+# subcommands exit 1 there, which set -e would turn into an exit.
 migrate_kubectl_provider() {
   if [[ -n "$(terraform state list 2>/dev/null)" ]]; then
     terraform state replace-provider -auto-approve \
@@ -498,50 +533,53 @@ migrate_kubectl_provider() {
   fi
 }
 
-# 2 applies, in order: bootstrap+cluster+platform first (its state feeds
-# cicd's terraform_remote_state read — see cicd/main.tf's file header for why
-# cicd can't be folded into this same apply), then cicd. Both run from
-# examples/self-deploy/{root,cicd} — the repo root and cicd/ directories are
-# pure Terraform modules now (no backend block of their own; see
-# providers.tf / cicd/providers.tf), so they can't be applied directly.
-# examples/self-deploy/{root,cicd} are the actual state-holding root configs
-# that wrap them — see examples/self-deploy/root/main.tf's header comment.
+# Root first: cicd reads its state.
 echo
 echo "════════ terraform apply (bootstrap + cluster + platform) ════════"
 cd "${REPO_ROOT}/examples/self-deploy/root"
 terraform init -upgrade -reconfigure -backend-config="../../../env/backend-${ENV}.tfbackend"
 migrate_kubectl_provider
 
-# ── DNS delegation — only when Terraform is about to create a NEW Route53
-# zone. Delegating dns_zone to AWS's nameservers at your registrar/parent
-# zone is out-of-band and human-timed -- Terraform has no access to do it
-# for you. Until it's done, ACM certificate validation (DNS-01 style CNAME)
-# can't succeed -- and that validation (aws_acm_certificate_validation) is
-# one of the resources the full apply below creates, so it hangs for a very
-# long time before ever reporting failure, with no chance to prompt for
-# delegation afterward -- it never gets that far.
-#
-# Fix: apply -target just the zone first. It has no dependencies, so this
-# is fast, and returns normally with full live output. (An earlier version
-# of this script instead backgrounded the full apply and polled `terraform
-# output` concurrently -- that avoided the hang, but running terraform
-# non-interactively like that silences its normal progress output until
-# the whole apply exits, which looks exactly like a hang and isn't worth
-# the confusion -- confirmed live, not just reasoned about.) Once the zone
-# exists we can prompt for delegation as a plain, ordinary foreground step,
-# then run the real apply below completely normally -- by then delegation
-# is already done/propagating, so its cert validation succeeds on its own
-# same as it always does. Same class of issue GCP's self-deploy.sh checks
-# for (cert-manager's ACME challenge).
-MANAGE_DNS_ZONE=$(grep -E '^manage_dns_zone[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/.*=[[:space:]]*\(true\|false\).*/\1/')
-if [[ "${MANAGE_DNS_ZONE}" == "true" ]]; then
-  DNS_ZONE=$(grep -E '^dns_zone[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/')
-  echo "==> Creating the Route53 zone for ${DNS_ZONE} first (needed before delegation can happen)..."
-  terraform apply -auto-approve -compact-warnings \
-    -target=module.infra.module.bootstrap.aws_route53_zone.main \
-    -var-file="../../../env/${ENV}.tfvars"
-  ZONE_NS=$(terraform output -json route53_name_servers 2>/dev/null | jq -r '.[]' | sed 's/\.$//' | sort)
-  if [[ -n "${ZONE_NS}" ]]; then
+# Sets RESOLVED to dns_zone's NS records as 8.8.8.8 sees them, sorted,
+# without dig's trailing dots. dig exits non-zero when it gets no answer at
+# all (9: 8.8.8.8 unreachable); then RESOLVED is empty, DNS_QUERY_FAILED is
+# 1 and it warns, instead of set -e ending the script.
+RESOLVED=""
+DNS_QUERY_FAILED=0
+public_ns() {
+  local out rc=0
+  out=$(dig +short NS "$1" @8.8.8.8 2>/dev/null) || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    RESOLVED=""
+    DNS_QUERY_FAILED=1
+    echo "⚠ Couldn't query 8.8.8.8 for $1's nameservers (dig exited ${rc}). Check the"
+    echo "  delegation by hand, e.g. dig +short NS $1 from a machine that can."
+    return 0
+  fi
+  DNS_QUERY_FAILED=0
+  RESOLVED=$(sed 's/\.$//' <<<"${out}" | sort)
+}
+
+# ── DNS delegation, when Terraform manages the zone ──────────────────────────
+# ACM validation in the full apply hangs until dns_zone is delegated, so the
+# zone is created first with -target and delegation checked before going on.
+# A client certificate needs no validation, but the cicd apply still connects
+# to argocd.<dns_zone>.
+if cfg_bool manage_dns_zone; then
+  DNS_ZONE=$(cfg_get dns_zone)
+  # Only a new install: on an existing one, a targeted plan fails when it
+  # leaves out a resource a moved block applies to (module.vpc, the ACM
+  # certificate), and the zone is already there anyway.
+  STATE_ADDRS=$(terraform state list 2>/dev/null || true)
+  if ! grep -qxF 'module.infra.module.bootstrap.aws_route53_zone.main[0]' <<<"${STATE_ADDRS}"; then
+    echo "==> Creating the Route53 zone for ${DNS_ZONE} first (needed before delegation can happen)..."
+    terraform apply -auto-approve -compact-warnings -target=module.infra.module.bootstrap.aws_route53_zone.main -var-file="${VAR_FILE}"
+  fi
+  ZONE_NS=$(terraform output -json route53_name_servers 2>/dev/null | jq -r '.[]' | sed 's/\.$//' | sort || true)
+  public_ns "${DNS_ZONE}"
+  if [[ -n "${ZONE_NS}" && "${RESOLVED}" == "${ZONE_NS}" ]]; then
+    echo "✓ ${DNS_ZONE} is already delegated to its Route53 zone."
+  elif [[ -n "${ZONE_NS}" ]]; then
     echo
     echo "════════ DNS delegation required ════════"
     echo "Add an NS record for ${DNS_ZONE} at your domain registrar (or your"
@@ -552,47 +590,89 @@ if [[ "${MANAGE_DNS_ZONE}" == "true" ]]; then
       echo "==> DNS wait skipped -- not continuing to the full apply."
       echo "    Once that delegation is in place, re-run the exact same command:"
       echo "      $0 ${ENV}"
-      echo "    (the Route53 zone above already exists, so that step will be a"
-      echo "    fast no-op this time -- it'll go straight into the full apply.)"
+      echo "    (the Route53 zone already exists and, once delegated, it goes"
+      echo "    straight into the full apply.)"
+      if [[ "${DNS_QUERY_FAILED}" -eq 1 ]]; then
+        echo "    8.8.8.8 couldn't be reached from here, so this can't tell whether"
+        echo "    it's already delegated: run it where 8.8.8.8 answers DNS queries."
+      fi
       exit 0
     fi
     read -rp "Press Enter once you've added it " _
     echo "==> Checking DNS delegation (this can take several minutes to propagate)..."
-    # Strip trailing dots on both sides before comparing -- Route53's own API
-    # (and this output) return bare hostnames with no trailing dot, but dig
-    # always returns FQDNs with one; normalizing both avoids a false
-    # "not propagated" mismatch either way. Verified against real Route53
-    # zones and real dig output before shipping this (not just a syntax check).
+    # Three failed queries in a row: 8.8.8.8 isn't reachable from here, so
+    # waiting won't tell us anything.
+    DNS_FAILURES=0
     for i in $(seq 1 40); do
-      RESOLVED=$(dig +short NS "${DNS_ZONE}" @8.8.8.8 2>/dev/null | sed 's/\.$//' | sort)
+      public_ns "${DNS_ZONE}"
       if [[ -n "${RESOLVED}" && "${RESOLVED}" == "${ZONE_NS}" ]]; then
         echo "✓ DNS delegation confirmed."
         break
+      fi
+      if [[ "${DNS_QUERY_FAILED}" -eq 1 ]]; then
+        DNS_FAILURES=$((DNS_FAILURES + 1))
+        [[ ${DNS_FAILURES} -ge 3 ]] && break
+      else
+        DNS_FAILURES=0
       fi
       echo "  Not propagated yet (attempt ${i}/40) — waiting 15s..."
       sleep 15
     done
     if [[ "${RESOLVED}" != "${ZONE_NS}" ]]; then
-      echo "⚠ Still not resolving after 10 minutes — ACM certificate validation"
-      echo "  below will keep failing until this delegation is correct. No need"
-      echo "  to re-run this script for that; the validation resource keeps"
-      echo "  waiting on its own once delegation is fixed."
+      if [[ "${DNS_QUERY_FAILED}" -eq 1 ]]; then
+        DNS_STATUS="Couldn't confirm the delegation"
+      else
+        DNS_STATUS="Still not resolving after 10 minutes"
+      fi
+      if [[ "$(cfg_get tls.source)" == "acm" ]]; then
+        echo "⚠ ${DNS_STATUS} — ACM certificate validation"
+        echo "  below will keep failing until this delegation is correct. No need"
+        echo "  to re-run this script for that; the validation resource keeps"
+        echo "  waiting on its own once delegation is fixed."
+      else
+        echo "⚠ ${DNS_STATUS} — the cicd apply below"
+        echo "  connects to ArgoCD at its hostname in ${DNS_ZONE}, and fails until"
+        echo "  this delegation is correct. If it does, fix the delegation and"
+        echo "  re-run this script."
+      fi
     fi
   else
-    echo "⚠ Route53 zone wasn't in Terraform output after that apply —"
+    echo "⚠ The Route53 zone's nameservers aren't in the Terraform output —"
     echo "  something unexpected happened; check the output above before continuing."
   fi
 fi
 
-terraform apply -auto-approve -compact-warnings -var-file="../../../env/${ENV}.tfvars"
+terraform apply -auto-approve -compact-warnings -var-file="${VAR_FILE}"
 
 echo
 echo "════════ terraform apply (cicd) ════════"
 cd "${REPO_ROOT}/examples/self-deploy/cicd"
 terraform init -upgrade -reconfigure -backend-config="../../../env/backend-${ENV}-cicd.tfbackend"
 migrate_kubectl_provider
-terraform apply -auto-approve -compact-warnings -var-file="../../../env/${ENV}.tfvars"
+terraform apply -auto-approve -compact-warnings -var-file="${VAR_FILE}"
+
+# Nothing renews a certificate the client brings: say what's being served
+# and until when.
+print_client_certificate() {
+  local cert arn
+  case "$(cfg_get tls.source)" in
+    file)
+      cert=$(cfg_path tls.cert_file)
+      echo "==> TLS: your certificate from ${cert}, imported into ACM"
+      openssl x509 -inform PEM -in "${cert}" -noout -issuer -enddate 2>/dev/null | sed 's/^/    /' || true
+      echo "    Nothing renews it: before it expires, replace the files and run this script again."
+      ;;
+    acm_arn)
+      arn=$(cfg_get tls.acm_certificate_arn)
+      echo "==> TLS: your certificate ${arn}"
+      aws acm describe-certificate --certificate-arn "${arn}" --region "${REGION}" \
+        --query 'Certificate.[Issuer,NotAfter]' --output text 2>/dev/null |
+        awk -F '\t' '{ print "    issuer=" $1; print "    notAfter=" $2 }' || true
+      ;;
+  esac
+}
 
 echo
+print_client_certificate
 echo "✓ Deploy complete for env=${ENV}."
 echo "Generated secrets are saved at: ${SECRETS_FILE} — copy into your password manager, then delete the file."

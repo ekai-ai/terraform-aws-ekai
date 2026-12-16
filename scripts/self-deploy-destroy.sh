@@ -4,34 +4,18 @@
 #
 # Usage:  ./scripts/self-deploy-destroy.sh <ENV>
 #
-# The repo root and cicd/ are reusable Terraform modules (no backend block
-# of their own — see providers.tf / cicd/providers.tf); the actual
-# state-holding root configs that apply/destroy them live at
-# examples/self-deploy/{root,cicd} (down from the original 4 layers, but not
-# all the way to 1 — see cicd/main.tf's file header for why the cicd apply
-# has to stay separate from root's). Destroy runs in reverse dependency order:
-#   1. terraform destroy in cicd/ FIRST — it depends on the root config's
-#      cluster/ArgoCD still being live (its kubernetes/kubectl/argocd
-#      providers need a real API server + running ArgoCD to clean up
-#      ExternalSecrets/ServiceAccounts/the ArgoCD Application against), same
-#      as the original script destroyed 04-cicd before 03-platform/02-cluster.
-#   2. terraform destroy in the repo root (bootstrap+cluster+platform,
-#      combined) — Terraform sequences this internally in reverse dependency
-#      order (platform, then cluster, then bootstrap — see main.tf's module
-#      depends_on chain), with a VPC-orphan-cleanup retry if the first
-#      attempt fails on a VPC DependencyViolation (ALBs/ENIs the ALB
-#      controller hasn't finished releasing yet) — the same retry structure
-#      the old 4-separate-states script applied to its final 01-bootstrap
-#      destroy.
-#   3. optional: delete the S3 state bucket, ECR repos, CloudWatch logs, and
-#      the master Secrets Manager secret (cleanup-aws-env.sh)
-#   4. optional: delete the per-service secrets self-deploy.sh created
-#   5. optional: delete the ekai-terraform-<env> IAM user + its access key
-#      (the shared ekai-terraform-policy-infra/-cicd policies are left alone —
-#      other environments' users are attached to them too)
+# Destroys in reverse order:
+#   1. examples/self-deploy/cicd first: its providers need the cluster and
+#      ArgoCD still running.
+#   2. examples/self-deploy/root, retried once after a VPC cleanup if it
+#      fails on leftover ALBs/ENIs.
+#   3. optional: the S3 state bucket, ECR repos, CloudWatch logs and master
+#      secret (cleanup-aws-env.sh).
+#   4. optional: the per-service secrets self-deploy.sh created.
+#   5. optional: the ekai-terraform-<env> IAM user and its policies, and the
+#      old shared policies once nothing is attached to them.
 #
-# Each destructive stage has its own confirmation — say no to any of them and
-# the rest still runs. Safe to re-run if it fails partway.
+# Each destructive stage asks first. Safe to re-run if it fails partway.
 #
 # Requires: aws cli, terraform, jq.
 # ──────────────────────────────────────────────────────────────────────────────
@@ -45,47 +29,44 @@ if [[ $# -lt 1 ]]; then
   exit 1
 fi
 ENV="$1"
-TFVARS="${REPO_ROOT}/env/${ENV}.tfvars"
-
-if [[ ! -f "${TFVARS}" ]]; then
-  echo "==> ${TFVARS} not found -- attempting to recover it from Terraform state."
-  read -rp "AWS region this env was deployed into: " RECOVER_REGION </dev/tty
-  if [[ -z "${RECOVER_REGION}" ]]; then
-    echo "ERROR: region is required to recover ${TFVARS}."
-    exit 1
-  fi
-  "${SCRIPT_DIR}/recover-tfvars.sh" "${ENV}" "${RECOVER_REGION}"
-  if [[ ! -f "${TFVARS}" ]]; then
-    echo "ERROR: recovery failed -- ${TFVARS} still doesn't exist."
-    exit 1
-  fi
-  echo
-  echo "⚠ Recovered ${TFVARS} from state. Its values weren't verified against a"
-  echo "  plan first (see recover-tfvars.sh's own note on why that matters) --"
-  echo "  proceeding anyway since this is a destroy, not an apply."
-  echo
-fi
 
 for bin in aws terraform jq kubectl; do
   command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: '$bin' is required but not installed."; exit 1; }
 done
 
-# || true on both: pipefail fails the whole pipeline on a no-match grep even
-# though head/sed after it succeed, which would otherwise kill this script
-# under set -e before the checks on the next lines ever run -- cicd_provider
-# in particular is routinely absent (self-service tfvars leave it unset,
-# defaulting to "none" below).
-REGION=$(grep -E '^region[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
-[[ -z "${REGION}" ]] && { echo "ERROR: could not read 'region' from ${TFVARS}"; exit 1; }
-CICD_PROVIDER=$(grep -E '^cicd_provider[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
-[[ -z "${CICD_PROVIDER}" ]] && CICD_PROVIDER="none"
+# shellcheck source=lib/config.sh
+source "${SCRIPT_DIR}/lib/config.sh"
+
+SETTINGS_RC=0
+cfg_file_for "${ENV}" >/dev/null || SETTINGS_RC=$?
+[[ ${SETTINGS_RC} -eq 2 ]] && exit 1
+if [[ ${SETTINGS_RC} -eq 1 ]]; then
+  echo "==> No settings for ${ENV} in env/ -- restoring the copy kept in its state bucket."
+  cfg_restore "${ENV}" || exit 1
+  echo "✓ Restored $(basename "${CFG_FILE}") and the backend files."
+  echo
+fi
+
+cfg_load "${ENV}"
+VAR_FILE=$(cfg_var_file)
+REGION=$(cfg_get region)
+CICD_PROVIDER=$(cfg_get cicd_provider)
+# The settings' env value, which Terraform names the cluster and secrets
+# after. ENV, the file name, names only the IAM user and its policies.
+ENV_VALUE=$(cfg_get env)
 
 echo "════════════════════════════════════════════════════════════════"
 echo " Ekai AWS self-deploy DESTROY — environment: ${ENV} (region: ${REGION})"
 echo "════════════════════════════════════════════════════════════════"
 echo
-echo "This will permanently destroy the VPC, EKS cluster, RDS database,"
-echo "ArgoCD, CI/CD pipelines, and DNS zone for '${ENV}'. This cannot be undone."
+if [[ -n "$(cfg_get network.vpc_id)" ]]; then
+  echo "This will permanently destroy the EKS cluster, RDS database, ArgoCD,"
+  echo "CI/CD pipelines, and DNS zone for '${ENV}'. This cannot be undone."
+  echo "Your VPC ($(cfg_get network.vpc_id)) and its subnets are left alone."
+else
+  echo "This will permanently destroy the VPC, EKS cluster, RDS database,"
+  echo "ArgoCD, CI/CD pipelines, and DNS zone for '${ENV}'. This cannot be undone."
+fi
 echo
 read -rp "Type the environment name (${ENV}) to confirm: " CONFIRM_ENV
 if [[ "${CONFIRM_ENV}" != "${ENV}" ]]; then
@@ -93,32 +74,29 @@ if [[ "${CONFIRM_ENV}" != "${ENV}" ]]; then
   exit 1
 fi
 
-# Same reason as self-deploy.sh's Step 1: the Kubernetes/Helm resources in
-# every layer only grant access to the ekai-terraform-<env> identity
-# (cluster-creator exemption + aws-auth mapUsers), never to whatever AWS
-# credentials happen to be ambient in this shell. Without this, every
-# kubernetes_namespace/helm_release destroy fails with "Unauthorized" even
-# though the AWS-level destroy calls (RDS, VPC, ...) would have worked fine.
+# Only the ekai-terraform-<env> identity has Kubernetes access (cluster
+# creator), so every Kubernetes/Helm destroy needs its credentials.
 USER_NAME="ekai-terraform-${ENV}"
 echo
 echo "==> Minting a fresh access key for ${USER_NAME} (destroy needs the same"
 echo "    identity that created the cluster — ambient credentials won't have"
 echo "    Kubernetes RBAC access)..."
-mapfile -t EXISTING_KEYS < <(aws iam list-access-keys --user-name "${USER_NAME}" --query 'sort_by(AccessKeyMetadata, &CreateDate)[].AccessKeyId' --output text 2>/dev/null | tr '\t' '\n')
+# A loop, not mapfile: macOS ships bash 3.2.
+EXISTING_KEYS=()
+while IFS= read -r key; do
+  if [[ -n "${key}" ]]; then EXISTING_KEYS+=("${key}"); fi
+done < <(aws iam list-access-keys --user-name "${USER_NAME}" --query 'sort_by(AccessKeyMetadata, &CreateDate)[].AccessKeyId' --output text 2>/dev/null | tr '\t' '\n')
 if [[ ${#EXISTING_KEYS[@]} -ge 2 ]]; then
   echo "    ${USER_NAME} already has 2 access keys (AWS's max) — deleting the oldest (${EXISTING_KEYS[0]}) to make room."
   aws iam delete-access-key --user-name "${USER_NAME}" --access-key-id "${EXISTING_KEYS[0]}"
   EXISTING_KEYS=("${EXISTING_KEYS[@]:1}")
 fi
-# Key management itself (create/deactivate) runs on the operator's own
-# ambient credentials the whole time -- a just-created key needs a few
-# seconds to propagate before AWS will accept it for ANY call, including
-# deactivating the old ones. Only switch AWS_ACCESS_KEY_ID/SECRET over
-# after that propagation wait, right before it's actually needed.
+# Key management stays on the operator's credentials: a new key takes a few
+# seconds before AWS accepts it for any call.
 AK_JSON=$(aws iam create-access-key --user-name "${USER_NAME}")
 TF_AWS_ACCESS_KEY_ID=$(echo "${AK_JSON}" | jq -r .AccessKey.AccessKeyId)
 TF_AWS_SECRET_ACCESS_KEY=$(echo "${AK_JSON}" | jq -r .AccessKey.SecretAccessKey)
-for OLD_KEY in "${EXISTING_KEYS[@]}"; do
+for OLD_KEY in ${EXISTING_KEYS[@]+"${EXISTING_KEYS[@]}"}; do
   aws iam update-access-key --user-name "${USER_NAME}" --access-key-id "${OLD_KEY}" --status Inactive
 done
 echo "    Waiting for the new key to propagate..."
@@ -135,11 +113,8 @@ if [[ "${KEY_PROPAGATED}" -eq 0 ]]; then
   echo "      to just re-run this script if that happens."
 fi
 
-# Save whatever credential env vars the operator's own shell already had (if
-# any) so Section 5 below can restore them -- ekai-terraform-policy-infra/-cicd
-# grant no iam:*User*/iam:*AccessKey* actions at all (not even for
-# self-management), so deleting ekai-terraform-<env> itself needs the
-# operator's own admin identity back, not the scoped one exported next.
+# Section 5 deletes ekai-terraform-<env>, which its own policies can't do,
+# so it switches back to the operator's credentials saved here.
 _ORIG_AWS_ACCESS_KEY_ID_SET="${AWS_ACCESS_KEY_ID+x}"
 _ORIG_AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID-}"
 _ORIG_AWS_SECRET_ACCESS_KEY_SET="${AWS_SECRET_ACCESS_KEY+x}"
@@ -155,13 +130,60 @@ restore_admin_credentials() {
 export AWS_ACCESS_KEY_ID="${TF_AWS_ACCESS_KEY_ID}"
 export AWS_SECRET_ACCESS_KEY="${TF_AWS_SECRET_ACCESS_KEY}"
 
-# Both destroys run from examples/self-deploy/{cicd,root} — the repo root
-# and cicd/ directories are pure Terraform modules now (no backend block of
-# their own), so they can't be applied/destroyed directly. See
-# examples/self-deploy/root/main.tf's header comment.
+# ── The client's own VPC (network.vpc_id) ───────────────────────────────────
+# cleanup-vpc.sh deletes every load balancer, endpoint, security group and
+# loose ENI in a VPC. Fine for the VPC this repo created; never for a
+# client's, where those can be theirs. Client VPC = network.vpc_id in the
+# settings, or the client-VPC lookup in this env's state, in case the
+# settings in hand are out of date. Run from examples/self-deploy/root.
+is_client_vpc() {
+  local addrs
+  [[ -n "$(cfg_get network.vpc_id)" ]] && return 0
+  addrs=$(terraform state list 2>/dev/null || true)
+  grep -q '^module\.infra\.module\.bootstrap\.module\.existing_vpc\[' <<<"${addrs}"
+}
+
+# Instead of deleting anything in a client VPC: list what this install's
+# controllers may have left there, found by this cluster's own tags, for
+# the client to check and remove by hand.
+client_vpc_leftovers() {
+  local vpc_id cluster_name sgs enis
+  vpc_id=$(cfg_get network.vpc_id)
+  if [[ -z "${vpc_id}" ]]; then
+    vpc_id=$(terraform output -raw vpc_id 2>/dev/null || true)
+  fi
+  cluster_name="$(cfg_get eks_cluster_name)"
+  cluster_name="${cluster_name:-ekai-eks}-saas-${ENV_VALUE}"
+  echo "    ${vpc_id:-The VPC} is your own (network.vpc_id): nothing in it is deleted here."
+  [[ -n "${vpc_id}" ]] || return 0
+  sgs=$(aws ec2 describe-security-groups --region "${REGION}" \
+    --filters "Name=vpc-id,Values=${vpc_id}" "Name=tag:elbv2.k8s.aws/cluster,Values=${cluster_name}" \
+    --query 'SecurityGroups[].[GroupId,GroupName]' --output text 2>/dev/null || true)
+  enis=$(aws ec2 describe-network-interfaces --region "${REGION}" \
+    --filters "Name=vpc-id,Values=${vpc_id}" "Name=status,Values=available" "Name=tag:cluster.k8s.amazonaws.com/name,Values=${cluster_name}" \
+    --query 'NetworkInterfaces[].[NetworkInterfaceId,SubnetId]' --output text 2>/dev/null || true)
+  if [[ -z "${sgs}" && -z "${enis}" ]]; then
+    echo "    No security groups or loose network interfaces tagged for ${cluster_name} found."
+    return 0
+  fi
+  echo "    Left by ${cluster_name}'s controllers, and likely what's blocking the destroy -- check and delete them by hand:"
+  if [[ -n "${sgs}" ]]; then
+    echo "      security groups (AWS Load Balancer Controller):"
+    sed 's/^/        /' <<<"${sgs}"
+  fi
+  if [[ -n "${enis}" ]]; then
+    echo "      network interfaces (VPC CNI, not attached to anything):"
+    sed 's/^/        /' <<<"${enis}"
+  fi
+}
+
 vpc_cleanup() {
   echo "==> Checking for VPC orphan resources (ALBs, ENIs, SGs)..."
   cd "${REPO_ROOT}/examples/self-deploy/root"
+  if is_client_vpc; then
+    client_vpc_leftovers
+    return
+  fi
   VPC_ID=$(terraform output -raw vpc_id 2>/dev/null || echo "")
   if [[ -z "${VPC_ID}" || "${VPC_ID}" == "null" ]]; then
     echo "    No VPC ID found — skipping."
@@ -170,66 +192,31 @@ vpc_cleanup() {
   "${SCRIPT_DIR}/cleanup-vpc.sh" "${VPC_ID}" "${REGION}"
 }
 
-# aws-load-balancer-controller and external-secrets both register admission
-# webhooks with failurePolicy: Fail (hardcoded for most of them -- not
-# something their Helm charts expose as configurable). If either controller
-# is destroyed before every resource depending on its webhook (an Ingress,
-# a TargetGroupBinding, a ClusterSecretStore) is gone -- which the
-# time_sleep.wait_for_alb_cleanup ordering in modules/platform guards against
-# on a clean single run, but a prior failed/retried destroy attempt can still
-# leave this way -- that resource's own delete call hangs forever on a dead
-# webhook endpoint. During destroy nothing needs admission control enforced
-# anyway, so clear these up front; cheap and idempotent, same as vpc_cleanup.
+# The ALB controller and external-secrets register webhooks with
+# failurePolicy: Fail. After a failed destroy left a controller gone, deleting
+# an Ingress, TargetGroupBinding or ClusterSecretStore hangs on the dead
+# webhook, so clear them up front: nothing needs admission control here.
 cleanup_stale_webhooks() {
   echo "==> Clearing ALB controller / external-secrets webhook configs (prevents stuck deletes if their controller is already gone)..."
-  # Built from the same name + "-saas-<env>" convention modules/cluster uses
-  # (main.tf: eks_cluster_full_name = "${var.eks_cluster_name}-saas-${var.env}"),
-  # not read back via `terraform output` -- that output can already be gone
-  # from state mid-destroy (parallel branches finish destroying independently)
-  # while the real EKS API server is still up long enough for this exact
-  # webhook race to happen, which is exactly the case this function exists for.
+  # Built like modules/cluster's name, not read from `terraform output`: the
+  # output can be gone from state mid-destroy while the cluster is still up.
   local cluster_name_prefix
-  # || true: pipefail means a no-match grep (the common case -- eks_cluster_name
-  # is usually left commented out, defaulting elsewhere) fails the whole
-  # pipeline even though head/sed after it succeed, which kills this entire
-  # script right here under set -e with zero output. Same bug class fixed
-  # throughout ekai-deployer/install.sh -- missed it in this new function.
-  cluster_name_prefix=$(grep -E '^eks_cluster_name[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/.*=[[:space:]]*"\(.*\)".*/\1/' || true)
+  cluster_name_prefix=$(cfg_get eks_cluster_name)
   cluster_name_prefix="${cluster_name_prefix:-ekai-eks}"
-  local cluster_name="${cluster_name_prefix}-saas-${ENV}"
+  local cluster_name="${cluster_name_prefix}-saas-${ENV_VALUE}"
   aws eks update-kubeconfig --name "${cluster_name}" --region "${REGION}" >/dev/null 2>&1 || { echo "    Could not reach the cluster — skipping."; return; }
-  # By label, not by naming each webhook object individually -- both charts
-  # register more than one (external-secrets ships secretstore-validate AND a
-  # separate externalsecret-validate; naming one by one meant missing the
-  # other, found live when a destroy got stuck on it right after the first
-  # one was fixed). This catches every webhook either release has now or
-  # adds in a future chart version, under one release-scoped label instead
-  # of a name list.
+  # By label, not name: each chart registers more than one webhook.
   kubectl delete validatingwebhookconfigurations,mutatingwebhookconfigurations \
     -l "app.kubernetes.io/instance=aws-load-balancer-controller" --ignore-not-found || true
-  # external-secrets' chart does NOT label its webhooks with
-  # app.kubernetes.io/instance at all (confirmed live on a real cluster:
-  # secretstore-validate and externalsecret-validate only carry
-  # app.kubernetes.io/managed-by=Helm and external-secrets.io/component=webhook)
-  # -- the instance-label selector above never matched them, so they silently
-  # survived every run. Once the chart's own webhook Service was gone (e.g.
-  # helm_release.eso destroyed in an earlier partial/retried destroy), any
-  # later attempt to delete the ClusterSecretStore failed outright: "failed
-  # calling webhook ... service external-secrets-webhook not found".
+  # external-secrets' webhooks have no app.kubernetes.io/instance label.
   kubectl delete validatingwebhookconfigurations,mutatingwebhookconfigurations \
     -l "external-secrets.io/component=webhook" --ignore-not-found || true
 }
 
-# The AWS Load Balancer Controller sometimes finishes deleting the real ALB
-# and target group but never gets to remove the ingress.k8s.aws/resources /
-# elbv2.k8s.aws/resources finalizers from the Ingress/TargetGroupBinding
-# objects afterward (seen live: node<->control-plane connectivity degrades
-# partway through destroy while other modules tear down in parallel, so the
-# controller's own follow-up PATCH never lands). That leaves the namespace
-# stuck in Terminating forever even though nothing is actually leaked in AWS.
-# Only clear a finalizer after confirming via the AWS API that the real
-# resource is gone -- never strip it blindly, or a still-live ALB/target
-# group would leak.
+# The ALB controller sometimes deletes the ALB and target group but never
+# removes its finalizers, leaving the namespace stuck in Terminating. A
+# finalizer is only cleared once the AWS API confirms the resource is gone,
+# or a live ALB/target group would leak.
 cleanup_stuck_alb_finalizers() {
   echo "==> Checking for Ingress/TargetGroupBinding objects stuck on an AWS Load Balancer Controller finalizer..."
   local ingresses
@@ -271,12 +258,7 @@ cleanup_stuck_alb_finalizers() {
           echo "    ${ns}/${name}: target group still attached to a load balancer -- leaving finalizer alone."
           continue
         fi
-        # Exists but LoadBalancerArns is empty -- already detached from any
-        # ALB, so nothing is actually routing through it; the controller
-        # just isn't getting around to deleting the orphaned target group
-        # itself (confirmed live: found 3 of these, from 3 different,
-        # already-gone envs, left behind indefinitely). Safe to delete
-        # directly instead of leaving it to accumulate forever.
+        # Attached to no ALB: the controller leaves these behind for good.
         echo "    ${ns}/${name}: target group orphaned (no load balancer attached) -- deleting it and clearing the finalizer."
         aws elbv2 delete-target-group --region "${REGION}" --target-group-arn "${tg_arn}" 2>/dev/null || true
       fi
@@ -286,12 +268,7 @@ cleanup_stuck_alb_finalizers() {
   done <<< "${tgbs}"
 }
 
-# The ALB and its target group don't finish deleting at the same moment --
-# confirmed live: the ALB was already gone (Ingress finalizer cleared fine)
-# while the TargetGroupBinding's own target group was still around a few
-# minutes later, so a single cleanup_stuck_alb_finalizers pass cleared one
-# and correctly left the other, with nothing left to re-check it. Poll
-# instead of checking once.
+# The ALB and its target group can go minutes apart, so poll.
 wait_for_alb_finalizers_clear() {
   for i in $(seq 1 6); do
     cleanup_stuck_alb_finalizers
@@ -308,12 +285,8 @@ wait_for_alb_finalizers_clear() {
   done
 }
 
-# One-time, idempotent: state written before the kubectl provider moved from
-# the unmaintained gavinbunney/kubectl to its maintained alekc/kubectl fork
-# still names the old provider. A no-op on already-migrated state. Skipped
-# when the state has no resources yet (a new env): state subcommands exit 1
-# with "No state file was found!" there, and set -e would end the script.
-# Run from the config directory, right after its terraform init.
+# Older state names gavinbunney/kubectl. Skipped on empty state: state
+# subcommands exit 1 there, which set -e would turn into an exit.
 migrate_kubectl_provider() {
   if [[ -n "$(terraform state list 2>/dev/null)" ]]; then
     terraform state replace-provider -auto-approve \
@@ -322,87 +295,48 @@ migrate_kubectl_provider() {
 }
 
 # ── 1. Terraform destroy — cicd/ first ────────────────────────────────────────
-# Must run while the root config's cluster/ArgoCD are still live — cicd's
-# kubernetes/kubectl/argocd providers (configured from a remote_state read
-# against the root's state — see cicd/providers.tf) need a real API server
-# and a running ArgoCD to clean up ExternalSecrets/ServiceAccounts/the ArgoCD
-# Application against.
+# While the cluster and ArgoCD are still up: cicd's providers need them.
 echo
 echo "════════ terraform destroy (cicd) ════════"
 cd "${REPO_ROOT}/examples/self-deploy/cicd"
 terraform init -upgrade -reconfigure -backend-config="../../../env/backend-${ENV}-cicd.tfbackend" 1>/dev/null
 migrate_kubectl_provider
-terraform destroy -auto-approve -compact-warnings -var-file="../../../env/${ENV}.tfvars"
+terraform destroy -auto-approve -compact-warnings -var-file="${VAR_FILE}"
 
 echo
 echo "✓ cicd destroyed for env=${ENV}."
 
 # ── 2. Terraform destroy — repo root (bootstrap+cluster+platform) ────────────
-# Terraform sequences this internally in reverse dependency order — platform,
-# then cluster, then bootstrap (see main.tf's module depends_on chain) — the
-# same order the old 4-separate-states script used to drive by hand across
-# 03-platform/02-cluster/01-bootstrap (now that cicd is already gone above).
-#
-# VPC teardown is still the fragile part: the ALB controller, the EKS VPC CNI
-# plugin, and GuardDuty's EKS Runtime Monitoring all create ENIs/security
-# groups/VPC endpoints directly against the AWS API that Terraform never
-# tracks (no resource in state for them) -- a subnet's DependencyViolation
-# after platform is gone means something that same destroy pass should have
-# already deregistered (an ALB, an orphaned SG) didn't quite finish.
-#
-# cleanup-vpc.sh force-deletes ALBs and EVERY non-default security group in
-# the VPC via the raw AWS API -- that's only safe once platform (ArgoCD, the
-# ALB controller itself) is already destroyed and the cluster's nodes are
-# gone too. Running it before the first attempt (as this used to) deletes
-# security groups while the cluster is still fully up and running, which is
-# the likely explanation for a live control-plane<->kubelet timeout seen
-# during a stuck destroy (port 10250) right alongside the ArgoCD Ingress /
-# TargetGroupBinding finalizers never clearing -- the ALB controller trying
-# to manage resources cleanup-vpc.sh may have already ripped out from under
-# it. Not confirmed via CloudTrail, but regardless of whether that's the
-# exact mechanism, force-deleting live infrastructure's security groups
-# before the controllers that depend on them are gone is unsafe on its own
-# terms. Let the first attempt run with everything still live and able to
-# clean up after itself properly; only fall back to the blunt AWS-API
-# cleanup on retry, once platform is confirmed gone, matching cleanup-vpc.sh's
-# own documented precondition ("Run after platform-layer destroy").
+# The ALB controller, VPC CNI and GuardDuty create ENIs, security groups and
+# endpoints Terraform doesn't track, which can block the subnets' deletion.
+# cleanup-vpc.sh deletes every non-default security group in the VPC, so it
+# only runs on the retry, once platform and the nodes are gone: run earlier,
+# it pulls security groups out from under a live cluster.
 echo
 echo "════════ terraform destroy (bootstrap + cluster + platform) ════════"
 cd "${REPO_ROOT}/examples/self-deploy/root"
 terraform init -upgrade -reconfigure -backend-config="../../../env/backend-${ENV}.tfbackend" 1>/dev/null
 migrate_kubectl_provider
 cleanup_stale_webhooks
-if ! terraform destroy -auto-approve -compact-warnings -var-file="../../../env/${ENV}.tfvars"; then
+if ! terraform destroy -auto-approve -compact-warnings -var-file="${VAR_FILE}"; then
   echo "First destroy attempt failed — re-running VPC cleanup and retrying once..."
   vpc_cleanup
   cleanup_stale_webhooks
   echo "==> Waiting 5 minutes for EKS control-plane ENIs / ALBs to fully release before retrying..."
   sleep 300
-  # Only after the wait, not before -- the ALB is very likely still mid-
-  # deregistration-delay teardown right when the first attempt just failed,
-  # so checking here first (as this used to) always found it "still exists"
-  # and correctly left the finalizer alone, then never checked again. Found
-  # live: a destroy that retried, found the same stuck finalizer, and had
-  # nothing left to clear it since this ran too early.
+  # After the wait: right after the failure the ALB is usually still
+  # deregistering.
   wait_for_alb_finalizers_clear
-  terraform refresh -compact-warnings -var-file="../../../env/${ENV}.tfvars" 2>/dev/null || true
-  terraform destroy -auto-approve -compact-warnings -var-file="../../../env/${ENV}.tfvars"
+  terraform refresh -compact-warnings -var-file="${VAR_FILE}" 2>/dev/null || true
+  terraform destroy -auto-approve -compact-warnings -var-file="${VAR_FILE}"
 fi
 
 echo
 echo "✓ Terraform infrastructure destroyed for env=${ENV}."
 
 # ── 3. Optional: S3 state bucket + ECR + CW logs + master secret ─────────────
-# For self-service (cicd_provider = "none"), only the state bucket is ever
-# actually created here -- ECR repos come from existing_ecr_base_url (an
-# existing public registry; this repo never creates ECR repos), and the legacy
-# "${ENV}-ekai-db-credentials" master secret this step deletes was never
-# created either (self-deploy.sh's Step 3 skips it entirely for self-service).
-# The app's own secret (customer_secret_name, e.g. ekai-customer) is a
-# different, Terraform-managed resource -- already destroyed by the cicd
-# apply's terraform destroy in Section 1 above, unrelated to this step.
-# cleanup-aws-env.sh no-ops harmlessly on categories that don't exist either
-# way -- this prompt just says what's actually relevant for this deployment.
+# With cicd_provider = "none" only the state bucket exists: images come from
+# a public registry and self-deploy.sh creates no master secret.
 echo
 if [[ "${CICD_PROVIDER}" == "none" ]]; then
   read -rp "Also delete the S3 state bucket? [y/N] " CLEAN_AWS
@@ -416,16 +350,13 @@ else
 fi
 
 # ── 4. Optional: per-service secrets self-deploy.sh created ──────────────────
-# self-deploy.sh only ever creates these for cicd_provider != "none" (Step 3);
-# self-service generates one combined app secret (customer_secret_name)
-# instead, already destroyed by Terraform itself -- skip asking entirely
-# rather than prompting about secrets that were never created.
+# Only created for cicd_provider != "none".
 if [[ "${CICD_PROVIDER}" != "none" ]]; then
   echo
-  read -rp "Also delete the per-service secrets (${ENV}-ekai-backend/erd/profile)? [y/N] " CLEAN_SVC
+  read -rp "Also delete the per-service secrets (${ENV_VALUE}-ekai-backend/erd/profile)? [y/N] " CLEAN_SVC
   if [[ "${CLEAN_SVC}" =~ ^[Yy]$ ]]; then
     for SVC in ekai-backend ekai-erd ekai-profile; do
-      SNAME="${ENV}-${SVC}"
+      SNAME="${ENV_VALUE}-${SVC}"
       if aws secretsmanager describe-secret --secret-id "${SNAME}" --region "${REGION}" >/dev/null 2>&1; then
         aws secretsmanager delete-secret --secret-id "${SNAME}" --region "${REGION}" --force-delete-without-recovery >/dev/null
         echo "  Deleted: ${SNAME}"
@@ -437,13 +368,29 @@ if [[ "${CICD_PROVIDER}" != "none" ]]; then
 fi
 
 # ── 5. Optional: the IAM user self-deploy.sh created ──────────────────────────
-# Restore the operator's own admin credentials -- everything from here on
-# (deleting an IAM user, its access keys, its policy attachments) needs
-# admin-level IAM permissions the scoped ekai-terraform-<env> user was never
-# granted, not even for managing itself.
 restore_admin_credentials
 echo
 USER_NAME="ekai-terraform-${ENV}"
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+ENV_POLICY_NAMES="ekai-terraform-policy-infra-${ENV} ekai-terraform-policy-cicd-${ENV}"
+LEGACY_POLICY_NAMES="ekai-terraform-policy-infra ekai-terraform-policy-cicd"
+
+# A managed policy can only be deleted once its non-default versions are.
+# Not fatal: a bootstrapping identity set up before iam:DeletePolicy was in
+# PERMISSIONS.md can't, and a leftover policy attached to nothing is harmless.
+delete_policy() {
+  local arn="arn:aws:iam::${ACCOUNT_ID}:policy/$1" v
+  aws iam get-policy --policy-arn "${arn}" >/dev/null 2>&1 || return 0
+  for v in $(aws iam list-policy-versions --policy-arn "${arn}" --query 'Versions[?IsDefaultVersion==`false`].VersionId' --output text 2>/dev/null || true); do
+    aws iam delete-policy-version --policy-arn "${arn}" --version-id "${v}" 2>/dev/null || true
+  done
+  if aws iam delete-policy --policy-arn "${arn}" 2>/dev/null; then
+    echo "  Deleted IAM policy: $1"
+  else
+    echo "  ⚠ Couldn't delete IAM policy $1 (needs iam:DeletePolicy, see PERMISSIONS.md) — delete it by hand; nothing uses it now."
+  fi
+}
+
 read -rp "Also delete the IAM user ${USER_NAME} and its access key? [y/N] " CLEAN_IAM
 if [[ "${CLEAN_IAM}" =~ ^[Yy]$ ]]; then
   if aws iam get-user --user-name "${USER_NAME}" >/dev/null 2>&1; then
@@ -451,14 +398,27 @@ if [[ "${CLEAN_IAM}" =~ ^[Yy]$ ]]; then
       aws iam delete-access-key --user-name "${USER_NAME}" --access-key-id "${KEY}"
       echo "  Deleted access key: ${KEY}"
     done
-    aws iam detach-user-policy --user-name "${USER_NAME}" --policy-arn "arn:aws:iam::$(aws sts get-caller-identity --query Account --output text):policy/ekai-terraform-policy-infra" 2>/dev/null || true
-    aws iam detach-user-policy --user-name "${USER_NAME}" --policy-arn "arn:aws:iam::$(aws sts get-caller-identity --query Account --output text):policy/ekai-terraform-policy-cicd" 2>/dev/null || true
+    for PNAME in ${ENV_POLICY_NAMES} ${LEGACY_POLICY_NAMES}; do
+      aws iam detach-user-policy --user-name "${USER_NAME}" --policy-arn "arn:aws:iam::${ACCOUNT_ID}:policy/${PNAME}" 2>/dev/null || true
+    done
     aws iam delete-user --user-name "${USER_NAME}"
     echo "  Deleted IAM user: ${USER_NAME}"
-    echo "  (ekai-terraform-policy-infra/-cicd left in place — other environments use them)"
   else
     echo "  ${USER_NAME} not found — skipping."
   fi
+  # This env's own policies always; the old shared ones only once nothing is
+  # attached to them (other envs deployed before per-env names still use them).
+  for PNAME in ${ENV_POLICY_NAMES}; do
+    delete_policy "${PNAME}"
+  done
+  for PNAME in ${LEGACY_POLICY_NAMES}; do
+    ATTACHED=$(aws iam get-policy --policy-arn "arn:aws:iam::${ACCOUNT_ID}:policy/${PNAME}" --query 'Policy.AttachmentCount' --output text 2>/dev/null || true)
+    if [[ "${ATTACHED}" == "0" ]]; then
+      delete_policy "${PNAME}"
+    elif [[ -n "${ATTACHED}" ]]; then
+      echo "  (old shared policy ${PNAME} left in place — ${ATTACHED} other env(s) still use it)"
+    fi
+  done
 else
   echo "Skipped."
 fi

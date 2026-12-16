@@ -3,9 +3,9 @@ variable "vpc_id" {
   type        = string
 }
 
-variable "vpc_cidr" {
-  description = "VPC CIDR block used to restrict RDS security group ingress to internal traffic only"
-  type        = string
+variable "ingress_cidrs" {
+  description = "CIDRs allowed to reach PostgreSQL: the VPC's CIDR, or with the client's own VPC, its private subnets' CIDRs"
+  type        = list(string)
 }
 
 variable "private_subnet_ids" {

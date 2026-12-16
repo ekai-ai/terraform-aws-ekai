@@ -113,9 +113,7 @@ variable "eks_public_access_cidrs" {
   default     = ["0.0.0.0/0"]
 }
 
-# ── Formerly read via `data "terraform_remote_state" "bootstrap"` ────────────
-# Wired automatically from module.bootstrap's outputs by the root module
-# (see ../../main.tf) — nothing to set in tfvars for these.
+# ── From module.bootstrap, wired by the root module ──────────────────────────
 
 variable "vpc_id" {
   description = "VPC ID (sourced from the bootstrap submodule's output)"
@@ -134,5 +132,10 @@ variable "private_subnet_ids" {
 
 variable "public_subnet_ids" {
   description = "Public subnet IDs (sourced from the bootstrap submodule's output) — this layer doesn't consume it directly, only re-exports it for the platform/cicd submodules."
+  type        = list(string)
+}
+
+variable "workload_cidrs" {
+  description = "CIDRs the RDS security group accepts PostgreSQL from (sourced from the bootstrap submodule's output): the VPC's CIDR, or the private subnets' with network.vpc_id."
   type        = list(string)
 }

@@ -58,6 +58,14 @@ public_subnet_cidrs  = ["172.16.4.0/26", "172.16.8.0/26", "172.16.0.0/26"]    # 
 private_subnet_cidrs = ["172.16.12.0/26", "172.16.14.0/26", "172.16.15.0/26"] # EKS nodes + RDS
 # cluster_version = "1.32"   # uncomment to pin a specific version, otherwise AWS uses latest
 
+# Your own VPC instead of one created from the CIDRs above (see README "Using
+# your own VPC"). New installs only.
+# network = {
+#   vpc_id             = "vpc-0123456789abcdef0"
+#   private_subnet_ids = ["subnet-...", "subnet-..."] # one per AZ, NAT'd
+#   public_subnet_ids  = ["subnet-...", "subnet-..."] # same AZs, routed to an IGW
+# }
+
 # EKS worker node count. Cluster Autoscaler scales the node group between
 # these two based on pending pod resource requests -- node_min_size is the
 # floor (and initial desired size), mode_max_size the ceiling.

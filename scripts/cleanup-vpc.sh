@@ -2,22 +2,31 @@
 # ============================================================================
 # VPC Orphan Cleanup Script
 # ============================================================================
-# Deletes AWS resources created by Kubernetes controllers (ALB Controller,
-# EKS CNI, EKS VPC endpoints) that Terraform does NOT manage and that block
-# VPC deletion.
-#
-# Run after platform-layer destroy and before VPC destroy when:
+# Deletes what Kubernetes controllers (ALB controller, EKS CNI, VPC
+# endpoints) left in the VPC, outside Terraform, when a destroy fails with
 #   DependencyViolation: The subnet '...' has dependencies
 #   DependencyViolation: Network ... has some mapped public address(es)
 #
-# Usage:
-#   ./scripts/cleanup-vpc.sh <vpc-id> <region>
+# Usage:  ./scripts/cleanup-vpc.sh <vpc-id> <region>
 # ============================================================================
 
 set -euo pipefail
 
 VPC_ID="${1:?Usage: $0 <vpc-id> <region>}"
 REGION="${2:?Usage: $0 <vpc-id> <region>}"
+
+# Only for a VPC this repo created (tagged Name=<env>-vpc,
+# ManagedBy=Terraform): everything below is VPC-wide, and in a client's own
+# VPC would delete their load balancers and security groups too.
+VPC_TAGS=$(aws ec2 describe-vpcs --vpc-ids "$VPC_ID" --region "$REGION" \
+  --query 'Vpcs[0].Tags' --output json 2>/dev/null || echo "null")
+if ! echo "$VPC_TAGS" | jq -e 'any(.[]?; .Key == "ManagedBy" and .Value == "Terraform")
+    and any(.[]?; .Key == "Name" and (.Value | endswith("-vpc")))' >/dev/null 2>&1; then
+  echo "ERROR: $VPC_ID doesn't look like a VPC this repo created (no Name=<env>-vpc and"
+  echo "ManagedBy=Terraform tags, or it couldn't be read). Not touching it: this script"
+  echo "deletes every load balancer and security group in the VPC."
+  exit 1
+fi
 
 echo "==========================================="
 echo "  K8s Orphan Cleanup: $VPC_ID ($REGION)"
@@ -42,13 +51,10 @@ else
 fi
 
 # ── Step 2: Delete VPC Interface Endpoints ────────────────────────────────────
-# EKS creates VPC Interface Endpoints for cluster networking. These are not
-# managed by Terraform and must be deleted before VPC subnets can be removed.
 echo ""
 echo "[2/4] Deleting VPC Interface Endpoints..."
 
-# Include all active states — endpoint may be in 'deleting' from a previous
-# failed destroy attempt; those are already being removed but ENIs still attached.
+# 'deleting' too: one from an earlier failed destroy can still hold ENIs.
 ENDPOINTS=$(aws ec2 describe-vpc-endpoints \
   --filters "Name=vpc-id,Values=$VPC_ID" \
   --query 'VpcEndpoints[?State!=`deleted`].VpcEndpointId' \
@@ -56,7 +62,6 @@ ENDPOINTS=$(aws ec2 describe-vpc-endpoints \
 
 if [ -n "$ENDPOINTS" ]; then
   echo "  Found endpoints: $ENDPOINTS"
-  # Delete only available/pending ones (deleting ones are already in progress)
   DELETABLE=$(aws ec2 describe-vpc-endpoints \
     --filters "Name=vpc-id,Values=$VPC_ID" \
     --query 'VpcEndpoints[?State==`available` || State==`pending`].VpcEndpointId' \
@@ -67,7 +72,6 @@ if [ -n "$ENDPOINTS" ]; then
   done
   echo "  Waiting 90s for endpoint ENIs to release..."
   sleep 90
-  # Verify endpoints are gone
   REMAINING=$(aws ec2 describe-network-interfaces \
     --filters "Name=vpc-id,Values=$VPC_ID" \
               "Name=interface-type,Values=vpc_endpoint" \
@@ -82,10 +86,8 @@ else
 fi
 
 # ── Step 3: Delete K8s-created Security Groups ───────────────────────────────
-# ALB controller creates a frontend SG and a backend node-port SG that each
-# have ingress/egress rules referencing the other. Attempting to delete either
-# while the cross-reference exists fails with DependencyViolation. Revoke all
-# SG-to-SG rules first, then delete the SGs.
+# The ALB controller's frontend and backend SGs reference each other, so
+# neither deletes until the SG-to-SG rules are revoked.
 echo ""
 echo "[3/4] Deleting K8s-created Security Groups (tagged kubernetes.io/cluster/*)..."
 K8S_SGS=$(aws ec2 describe-security-groups \
@@ -102,7 +104,6 @@ ALB_SGS=$(aws ec2 describe-security-groups \
 
 ALL_K8S_SGS="$K8S_SGS $ALB_SGS"
 
-# First pass: revoke all SG-to-SG ingress and egress rules (breaks cross-refs)
 for SG in $ALL_K8S_SGS; do
   [ -z "$SG" ] && continue
   INGRESS=$(aws ec2 describe-security-groups --group-ids "$SG" --region "$REGION" \
@@ -123,7 +124,6 @@ for SG in $ALL_K8S_SGS; do
   fi
 done
 
-# Second pass: delete the now-isolated SGs
 for SG in $ALL_K8S_SGS; do
   [ -z "$SG" ] && continue
   echo "  Deleting: $SG"
@@ -135,8 +135,7 @@ if [ -z "$(echo "$ALL_K8S_SGS" | tr -d ' ')" ]; then
 fi
 
 # ── Step 4: Delete any remaining non-default security groups ─────────────────
-# AWS-managed SGs (e.g. GuardDutyManagedSecurityGroup) block VPC deletion.
-# Delete all non-default SGs not already handled above.
+# AWS-managed SGs (e.g. GuardDutyManagedSecurityGroup) block VPC deletion too.
 echo ""
 echo "[4/5] Deleting remaining non-default security groups..."
 REMAINING_SGS=$(aws ec2 describe-security-groups \
@@ -146,7 +145,6 @@ REMAINING_SGS=$(aws ec2 describe-security-groups \
 
 for SG in $REMAINING_SGS; do
   [ -z "$SG" ] && continue
-  # Revoke cross-references first
   INGRESS=$(aws ec2 describe-security-groups --group-ids "$SG" --region "$REGION" \
     --query 'SecurityGroups[0].IpPermissions[?UserIdGroupPairs!=`[]`]' \
     --output json 2>/dev/null || echo "[]")

@@ -1,18 +1,10 @@
 # ──────────────────────────────────────────────────────────────────────────────
-# examples/self-deploy/root/variables.tf — mirrors ../../../variables.tf
-# (the "infra" module's own variables.tf — bootstrap+cluster+platform) 1:1,
-# same names/types/defaults/descriptions. This is the file that actually
-# receives `-var-file=env/<env>.tfvars`; main.tf here just passes every one
-# of these straight through to `module "infra" { source = "../../.." }` as
-# X = var.X. See ../../../variables.tf for the full original commentary this
-# mirrors (name collision notes, why each variable exists, etc.) — not
-# repeated here to avoid the two copies drifting out of sync in wording while
-# still needing to stay in sync in substance.
+# Mirrors ../../../variables.tf (names, types, defaults, descriptions), except
+# that tls.source = "file" takes file paths here. main.tf passes each through.
 # ──────────────────────────────────────────────────────────────────────────────
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Shared across layers (also redeclared in ../cicd/variables.tf where cicd
-# needs its own copy — see note above)
+# Shared across modules (cicd needs some of these too)
 # ═══════════════════════════════════════════════════════════════════════════
 
 variable "region" {
@@ -55,12 +47,6 @@ variable "argocd_ingress_host" {
 }
 
 # ── CI/CD provider ─────────────────────────────────────────────────────────────
-# NOTE: only cicd_provider = "none" (self-service) is functional in this
-# distribution. modules/code_build, modules/github_actions_cicd, and
-# modules/amplify_frontend from the source codebase are intentionally not
-# included here (see modules/cicd/main.tf's file header) — default changed
-# from the source codebase's "codebuild" to "none" accordingly, since this
-# repo only ever ships self-service deployments.
 variable "cicd_provider" {
   description = <<-EOT
     CI/CD provider for building and pushing Docker images.
@@ -108,6 +94,106 @@ variable "public_subnet_cidrs" {
 variable "private_subnet_cidrs" {
   description = "CIDR blocks for private subnets"
   type        = list(string)
+}
+
+variable "network" {
+  description = <<-EOT
+    Your own VPC, instead of one created from vpc_cidr and the subnet CIDRs
+    above (those are then ignored). All three or none:
+      vpc_id             -- the VPC, in `region`, with DNS resolution and DNS
+                            hostnames on.
+      private_subnet_ids -- one per AZ, at least 2 AZs, with outbound internet
+                            (NAT gateway or transit gateway). EKS nodes, RDS
+                            and EFS go here, and need enough free addresses
+                            (see README "Using your own VPC").
+      public_subnet_ids  -- one in each of those AZs, routed to an internet
+                            gateway. The internet-facing ALBs go here.
+    Nothing in your VPC is created, changed or tagged, apart from the
+    security groups, network interfaces and EKS/RDS/EFS this install adds.
+    For a new install only: changing this on an existing one replaces the
+    cluster and the database.
+  EOT
+  type = object({
+    vpc_id             = optional(string)
+    private_subnet_ids = optional(list(string), [])
+    public_subnet_ids  = optional(list(string), [])
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition = (var.network.vpc_id == null
+      ? length(var.network.private_subnet_ids) == 0 && length(var.network.public_subnet_ids) == 0
+      : length(var.network.private_subnet_ids) > 0 && length(var.network.public_subnet_ids) > 0
+    )
+    error_message = "network needs vpc_id, private_subnet_ids and public_subnet_ids together, or none of them."
+  }
+
+  validation {
+    condition     = var.network.vpc_id == null || can(regex("^vpc-([0-9a-f]{8}|[0-9a-f]{17})$", var.network.vpc_id))
+    error_message = "network.vpc_id must be a VPC ID, like vpc-0123456789abcdef0."
+  }
+
+  validation {
+    condition = alltrue([
+      for s in concat(var.network.private_subnet_ids, var.network.public_subnet_ids) : can(regex("^subnet-([0-9a-f]{8}|[0-9a-f]{17})$", s))
+    ])
+    error_message = "network.private_subnet_ids and network.public_subnet_ids must be subnet IDs, like subnet-0123456789abcdef0."
+  }
+
+  validation {
+    condition     = var.network.vpc_id == null || (length(var.network.private_subnet_ids) >= 2 && length(var.network.public_subnet_ids) >= 2)
+    error_message = "network needs at least 2 private and 2 public subnets, in different AZs: EKS and RDS both need subnets in 2 AZs."
+  }
+
+  validation {
+    condition = (
+      length(distinct(concat(var.network.private_subnet_ids, var.network.public_subnet_ids)))
+      == length(var.network.private_subnet_ids) + length(var.network.public_subnet_ids)
+    )
+    error_message = "network lists a subnet twice. Each private and public subnet must be a different subnet."
+  }
+}
+
+# ── TLS certificate ─────────────────────────────────────────────────────────
+
+variable "tls" {
+  description = <<-EOT
+    Where the certificate the ALBs serve comes from -- see the repo root's
+    variable of the same name. Here, tls.source = "file" takes file paths
+    instead of PEM content: cert_file (the certificate, alone or followed by
+    its intermediates), key_file (its unencrypted private key) and optionally
+    chain_file (the intermediates), absolute or relative to the repo root.
+  EOT
+  type = object({
+    source              = optional(string, "acm")
+    acm_certificate_arn = optional(string)
+    cert_file           = optional(string)
+    key_file            = optional(string)
+    chain_file          = optional(string)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = contains(["acm", "acm_arn", "file"], var.tls.source)
+    error_message = "tls.source must be \"acm\", \"acm_arn\" or \"file\"."
+  }
+
+  validation {
+    condition     = var.tls.source != "acm_arn" || can(regex("^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-f-]+$", var.tls.acm_certificate_arn))
+    error_message = "tls.source = \"acm_arn\" needs tls.acm_certificate_arn, the certificate's ARN (arn:aws:acm:<region>:<account>:certificate/<id>)."
+  }
+
+  validation {
+    condition     = var.tls.source != "acm_arn" || try(split(":", var.tls.acm_certificate_arn)[3] == var.region, true)
+    error_message = "tls.acm_certificate_arn is in a different region from region. A load balancer can only use an ACM certificate from its own region: import or request the certificate in ${var.region}."
+  }
+
+  validation {
+    condition     = var.tls.source != "file" || (try(trimspace(var.tls.cert_file), "") != "" && try(trimspace(var.tls.key_file), "") != "")
+    error_message = "tls.source = \"file\" needs tls.cert_file and tls.key_file: paths to the PEM certificate and its private key, absolute or relative to the repo root."
+  }
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -314,21 +400,25 @@ variable "neo4j_storage_class" {
 }
 
 variable "neo4j_memory_request" {
-  type    = string
-  default = "2Gi"
+  description = "Memory request for the Neo4j pod."
+  type        = string
+  default     = "2Gi"
 }
 
 variable "neo4j_memory_limit" {
-  type    = string
-  default = "4Gi"
+  description = "Memory limit for the Neo4j pod."
+  type        = string
+  default     = "4Gi"
 }
 
 variable "neo4j_cpu_request" {
-  type    = string
-  default = "500m"
+  description = "CPU request for the Neo4j pod."
+  type        = string
+  default     = "500m"
 }
 
 variable "neo4j_cpu_limit" {
-  type    = string
-  default = "2"
+  description = "CPU limit for the Neo4j pod."
+  type        = string
+  default     = "2"
 }
