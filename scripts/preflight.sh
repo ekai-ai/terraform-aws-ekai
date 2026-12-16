@@ -246,7 +246,8 @@ check_network() {
   # already holds, so a shortfall is only a warning then. Without
   # eks:DescribeCluster, a backend file means init-state-backend.sh has run.
   installed=false
-  cluster="$(cfg_get eks_cluster_name)-saas-$(cfg_get env)"
+  cluster="$(cfg_get eks_cluster_name)"
+  cluster="${cluster:-ekai-eks}-saas-$(cfg_get env)"
   if eks_err=$(aws eks describe-cluster --name "${cluster}" --region "${region}" --query cluster.name --output text 2>&1 >/dev/null); then
     installed=true
   elif [[ "${eks_err}" != *ResourceNotFoundException* && -f "${REPO_ROOT}/env/backend-${ENV}.tfbackend" ]]; then

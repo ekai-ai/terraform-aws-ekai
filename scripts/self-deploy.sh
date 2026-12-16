@@ -219,7 +219,8 @@ POLICY
 # VPC" explains each statement.
 CLIENT_VPC_ID=$(cfg_get network.vpc_id)
 if [[ -n "${CLIENT_VPC_ID}" ]]; then
-  CLUSTER_FULL_NAME="$(cfg_get eks_cluster_name)-saas-${ENV_VALUE}"
+  CLUSTER_FULL_NAME="$(cfg_get eks_cluster_name)"
+  CLUSTER_FULL_NAME="${CLUSTER_FULL_NAME:-ekai-eks}-saas-${ENV_VALUE}"
   # VPCNetworking and LoadBalancerCleanup become read-only (Describe*, the
   # wildcard because IAM caps a policy at 6144 characters); the statements
   # after them add back the writes that are needed, scoped.
