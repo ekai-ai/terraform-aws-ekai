@@ -148,9 +148,12 @@ existing installs' state where it was, so they plan no changes. Changing
 `network` on an existing install replaces the cluster and the database: it's
 for new installs.
 
-Destroy never runs `scripts/cleanup-vpc.sh` (VPC-wide deletes) when the VPC is
-the client's, and `cleanup-vpc.sh` itself refuses a VPC without the
-`Name=<env>-vpc` / `ManagedBy=Terraform` tags `modules/vpc` sets.
+Destroy runs `scripts/cleanup-vpc.sh` (VPC-wide deletes) only when the env's
+state holds `modules/vpc`'s `aws_vpc`, i.e. the VPC is one Terraform created.
+With `network.vpc_id` set, or when the state can't be read, it only lists
+what this cluster's controllers left behind. `cleanup-vpc.sh` itself also
+refuses a VPC without the `Name=<env>-vpc` / `ManagedBy=Terraform` tags
+`modules/vpc` sets.
 
 ## Variable reference
 

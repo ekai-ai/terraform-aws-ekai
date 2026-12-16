@@ -130,32 +130,43 @@ restore_admin_credentials() {
 export AWS_ACCESS_KEY_ID="${TF_AWS_ACCESS_KEY_ID}"
 export AWS_SECRET_ACCESS_KEY="${TF_AWS_SECRET_ACCESS_KEY}"
 
-# ── The client's own VPC (network.vpc_id) ───────────────────────────────────
+# ── Which VPC: this install's, or the client's (network.vpc_id) ─────────────
 # cleanup-vpc.sh deletes every load balancer, endpoint, security group and
 # loose ENI in a VPC. Fine for the VPC this repo created; never for a
-# client's, where those can be theirs. Client VPC = network.vpc_id in the
-# settings, or the client-VPC lookup in this env's state, in case the
-# settings in hand are out of date. Run from examples/self-deploy/root.
-is_client_vpc() {
-  local addrs
-  [[ -n "$(cfg_get network.vpc_id)" ]] && return 0
-  addrs=$(terraform state list 2>/dev/null || true)
-  grep -q '^module\.infra\.module\.bootstrap\.module\.existing_vpc\[' <<<"${addrs}"
+# client's, where those can be theirs. So it only runs when this env's state
+# proves the VPC is ours: modules/vpc's aws_vpc, a resource Terraform
+# manages. A client VPC is only ever a data source, and a failed destroy
+# drops data sources from state, so a missing lookup proves nothing; the
+# settings in hand can be stale too. Run from examples/self-deploy/root.
+
+# own_vpc_id: prints the ID of the VPC this state manages. Exit 1 when there
+# isn't exactly one, 2 when the state can't be read.
+own_vpc_id() {
+  local state
+  state=$(terraform state pull 2>/dev/null) || return 2
+  [[ -n "${state}" ]] || return 1
+  jq -er '[.resources[]
+      | select(.mode == "managed" and .type == "aws_vpc" and .name == "vpc"
+          and ((.module // "") | test("(^|\\.)module\\.bootstrap\\.module\\.vpc(\\[0\\])?$")))
+      | .instances[].attributes.id]
+    | if length == 1 then .[0] else empty end' <<<"${state}" 2>/dev/null && return 0
+  # jq -e: 4 when nothing matched; anything else, the state didn't parse.
+  [[ $? -eq 4 ]] && return 1
+  return 2
 }
 
-# Instead of deleting anything in a client VPC: list what this install's
-# controllers may have left there, found by this cluster's own tags, for
-# the client to check and remove by hand.
-client_vpc_leftovers() {
+# Instead of deleting anything: list what this install's controllers may
+# have left in the VPC, found by this cluster's own tags, to check and
+# remove by hand.
+vpc_leftovers() {
   local vpc_id cluster_name sgs enis
   vpc_id=$(cfg_get network.vpc_id)
   if [[ -z "${vpc_id}" ]]; then
     vpc_id=$(terraform output -raw vpc_id 2>/dev/null || true)
   fi
+  [[ "${vpc_id}" == vpc-* ]] || return 0
   cluster_name="$(cfg_get eks_cluster_name)"
   cluster_name="${cluster_name:-ekai-eks}-saas-${ENV_VALUE}"
-  echo "    ${vpc_id:-The VPC} is your own (network.vpc_id): nothing in it is deleted here."
-  [[ -n "${vpc_id}" ]] || return 0
   sgs=$(aws ec2 describe-security-groups --region "${REGION}" \
     --filters "Name=vpc-id,Values=${vpc_id}" "Name=tag:elbv2.k8s.aws/cluster,Values=${cluster_name}" \
     --query 'SecurityGroups[].[GroupId,GroupName]' --output text 2>/dev/null || true)
@@ -163,10 +174,10 @@ client_vpc_leftovers() {
     --filters "Name=vpc-id,Values=${vpc_id}" "Name=status,Values=available" "Name=tag:cluster.k8s.amazonaws.com/name,Values=${cluster_name}" \
     --query 'NetworkInterfaces[].[NetworkInterfaceId,SubnetId]' --output text 2>/dev/null || true)
   if [[ -z "${sgs}" && -z "${enis}" ]]; then
-    echo "    No security groups or loose network interfaces tagged for ${cluster_name} found."
+    echo "    No security groups or loose network interfaces tagged for ${cluster_name} found in ${vpc_id}."
     return 0
   fi
-  echo "    Left by ${cluster_name}'s controllers, and likely what's blocking the destroy -- check and delete them by hand:"
+  echo "    Left in ${vpc_id} by ${cluster_name}'s controllers, and likely what's blocking the destroy -- check and delete them by hand:"
   if [[ -n "${sgs}" ]]; then
     echo "      security groups (AWS Load Balancer Controller):"
     sed 's/^/        /' <<<"${sgs}"
@@ -177,19 +188,31 @@ client_vpc_leftovers() {
   fi
 }
 
+# Unless the VPC is proven ours, nothing is deleted: the retry still runs,
+# and if leftovers block it, the list above says what to remove.
 vpc_cleanup() {
+  local vpc_id rc=0
   echo "==> Checking for VPC orphan resources (ALBs, ENIs, SGs)..."
   cd "${REPO_ROOT}/examples/self-deploy/root"
-  if is_client_vpc; then
-    client_vpc_leftovers
+  if [[ -n "$(cfg_get network.vpc_id)" ]]; then
+    echo "    $(cfg_get network.vpc_id) is your own (network.vpc_id): nothing in it is deleted here."
+    vpc_leftovers
     return
   fi
-  VPC_ID=$(terraform output -raw vpc_id 2>/dev/null || echo "")
-  if [[ -z "${VPC_ID}" || "${VPC_ID}" == "null" ]]; then
-    echo "    No VPC ID found — skipping."
-    return
-  fi
-  "${SCRIPT_DIR}/cleanup-vpc.sh" "${VPC_ID}" "${REGION}"
+  vpc_id=$(own_vpc_id) || rc=$?
+  case ${rc} in
+    0) "${SCRIPT_DIR}/cleanup-vpc.sh" "${vpc_id}" "${REGION}" "${ENV_VALUE}" ;;
+    1)
+      echo "    This env's state has no VPC created by this install (already deleted, or the VPC"
+      echo "    is your own) -- skipping the VPC cleanup, nothing is deleted."
+      vpc_leftovers
+      ;;
+    *)
+      echo "    ⚠ Couldn't read this env's Terraform state, so can't confirm the VPC is one this"
+      echo "      install created -- skipping the VPC cleanup, nothing is deleted."
+      vpc_leftovers
+      ;;
+  esac
 }
 
 # The ALB controller and external-secrets register webhooks with

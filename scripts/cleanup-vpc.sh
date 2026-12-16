@@ -7,22 +7,25 @@
 #   DependencyViolation: The subnet '...' has dependencies
 #   DependencyViolation: Network ... has some mapped public address(es)
 #
-# Usage:  ./scripts/cleanup-vpc.sh <vpc-id> <region>
+# Usage:  ./scripts/cleanup-vpc.sh <vpc-id> <region> [<env>]
+#   <env>: the settings' env value; when given, the VPC must be tagged
+#   Name=<env>-vpc exactly, not just any Name=*-vpc.
 # ============================================================================
 
 set -euo pipefail
 
-VPC_ID="${1:?Usage: $0 <vpc-id> <region>}"
-REGION="${2:?Usage: $0 <vpc-id> <region>}"
+VPC_ID="${1:?Usage: $0 <vpc-id> <region> [<env>]}"
+REGION="${2:?Usage: $0 <vpc-id> <region> [<env>]}"
+ENV_NAME="${3:-}"
 
 # Only for a VPC this repo created (tagged Name=<env>-vpc,
 # ManagedBy=Terraform): everything below is VPC-wide, and in a client's own
 # VPC would delete their load balancers and security groups too.
 VPC_TAGS=$(aws ec2 describe-vpcs --vpc-ids "$VPC_ID" --region "$REGION" \
   --query 'Vpcs[0].Tags' --output json 2>/dev/null || echo "null")
-if ! echo "$VPC_TAGS" | jq -e 'any(.[]?; .Key == "ManagedBy" and .Value == "Terraform")
-    and any(.[]?; .Key == "Name" and (.Value | endswith("-vpc")))' >/dev/null 2>&1; then
-  echo "ERROR: $VPC_ID doesn't look like a VPC this repo created (no Name=<env>-vpc and"
+if ! echo "$VPC_TAGS" | jq -e --arg name "${ENV_NAME:+${ENV_NAME}-vpc}" 'any(.[]?; .Key == "ManagedBy" and .Value == "Terraform")
+    and any(.[]?; .Key == "Name" and (if $name == "" then (.Value | endswith("-vpc")) else .Value == $name end))' >/dev/null 2>&1; then
+  echo "ERROR: $VPC_ID doesn't look like a VPC this repo created (no Name=${ENV_NAME:-<env>}-vpc and"
   echo "ManagedBy=Terraform tags, or it couldn't be read). Not touching it: this script"
   echo "deletes every load balancer and security group in the VPC."
   exit 1
