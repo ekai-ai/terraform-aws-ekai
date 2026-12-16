@@ -81,3 +81,22 @@ resource "aws_iam_role_policy" "cloudwatch_node" {
     ]
   })
 }
+
+# First pull through the ECR mirror creates the repo and imports the image.
+resource "aws_iam_role_policy" "ecr_mirror_node" {
+  count = var.ecr_mirror_repository_arn != "" ? 1 : 0
+  name  = "${var.env}-ecr-mirror-node-${var.region}"
+  role  = aws_iam_role.nodes_general.name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "ecr:BatchImportUpstreamImage",
+        "ecr:CreateRepository",
+      ]
+      Resource = var.ecr_mirror_repository_arn
+    }]
+  })
+}

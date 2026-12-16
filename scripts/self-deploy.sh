@@ -283,7 +283,9 @@ cat > "${POLICY_DIR}/cicd.json" <<'POLICY'
         "ecr:ListTagsForResource","ecr:UntagResource",
         "ecr:GetLifecyclePolicy","ecr:PutLifecyclePolicy","ecr:DeleteLifecyclePolicy",
         "ecr:PutImageTagMutability","ecr:GetRepositoryPolicy",
-        "ecr:SetRepositoryPolicy","ecr:DeleteRepositoryPolicy"
+        "ecr:SetRepositoryPolicy","ecr:DeleteRepositoryPolicy",
+        "ecr:CreatePullThroughCacheRule","ecr:DeletePullThroughCacheRule",
+        "ecr:DescribePullThroughCacheRules","ecr:UpdatePullThroughCacheRule"
       ], "Resource": "*" },
     { "Sid": "FrontendHosting", "Effect": "Allow", "Action": [ "amplify:*" ], "Resource": "*" },
     { "Sid": "DNSandCerts", "Effect": "Allow", "Action": [

@@ -259,3 +259,9 @@ variable "route53_zone_id" {
   description = "Route53 hosted zone ID. Sourced automatically from the bootstrap submodule's output — nothing to set in tfvars."
   type        = string
 }
+
+variable "ecr_mirror_registry" {
+  description = "Private ECR registry path that mirrors public.ecr.aws (the combined root's ecr_mirror_registry output). When set, images are pulled from <ecr_mirror_registry>/<existing_ecr_base_url without \"public.ecr.aws/\"> instead of existing_ecr_base_url. Empty = pull from existing_ecr_base_url directly."
+  type        = string
+  default     = ""
+}

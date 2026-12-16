@@ -358,11 +358,12 @@ echo
 echo "✓ Terraform infrastructure destroyed for env=${ENV}."
 
 # ── 3. Optional: S3 state bucket + ECR + CW logs + master secret ─────────────
-# With cicd_provider = "none" only the state bucket exists: images come from
+# With cicd_provider = "none" only the state bucket exists (plus the
+# "<env>-*" ECR mirror repos with enable_ecr_mirror = true): images come from
 # a public registry and self-deploy.sh creates no master secret.
 echo
 if [[ "${CICD_PROVIDER}" == "none" ]]; then
-  read -rp "Also delete the S3 state bucket? [y/N] " CLEAN_AWS
+  read -rp "Also delete the S3 state bucket (and any ${ENV}-* ECR mirror repos)? [y/N] " CLEAN_AWS
 else
   read -rp "Also delete the S3 state bucket, ECR repos, CloudWatch logs, and master secret? [y/N] " CLEAN_AWS
 fi

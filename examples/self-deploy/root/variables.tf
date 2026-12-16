@@ -283,6 +283,18 @@ variable "eks_public_access_cidrs" {
   default     = ["0.0.0.0/0"]
 }
 
+variable "enable_ecr_mirror" {
+  description = "Create a private ECR pull-through cache that mirrors public.ecr.aws in this account and region. The cicd apply then points the ekai-saas chart's imageRegistry at the mirror instead of existing_ecr_base_url (which must be a public.ecr.aws path). The Helm chart itself is still pulled from helm_chart_repo_url."
+  type        = bool
+  default     = false
+}
+
+variable "ecr_mirror_prefix" {
+  description = "Repository prefix of the private ECR mirror (2-30 characters). Null uses \"<env>-ekai-public\". Must be unique per account and region."
+  type        = string
+  default     = null
+}
+
 # ═══════════════════════════════════════════════════════════════════════════
 # platform submodule (ALB controller, ESO, Redis, Neo4j, ArgoCD, KEDA, reloader)
 # ═══════════════════════════════════════════════════════════════════════════

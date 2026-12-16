@@ -123,6 +123,8 @@ ekai_namespace = "ekai-saas"
 existing_ecr_base_url = "public.ecr.aws/s7m9t1b0"
 image_tag             = "latest"
 
+enable_ecr_mirror = false
+
 # Chart Terraform installs via ArgoCD — "*" tracks latest automatically.
 # OCI registry (public.ecr.aws), not the deployment-files repo's GitHub
 # Pages: that repo is private, and GitHub only serves private-repo Pages
