@@ -107,6 +107,8 @@ network interfaces to it:
   interface also needs `network-interface/*` unconditionally: the new
   interface has no VPC yet to condition on, but the subnet and security
   group it's created with still have to be in your VPC.
+- Tag removal (`ec2:DeleteTags`) only on those two security groups, matched
+  by their `Name` tags (see below).
 - Load balancer, listener and target group deletes (used by the destroy's
   stuck-finalizer cleanup) only on resources tagged
   `elbv2.k8s.aws/cluster` = this install's cluster name.
@@ -117,8 +119,9 @@ The condition keys were checked against the EC2 and ELB entries of AWS's
 `ec2:Vpc` (an ARN) on the `security-group`, `subnet` and `network-interface`
 resources of those actions, `ec2:CreateAction` on `CreateTags`, and
 `aws:ResourceTag/<key>` on the three ELB deletes. `ec2:DeleteTags` has no
-`ec2:Vpc` key, so it isn't granted: changing those two security groups' tags
-later needs it added by hand.
+`ec2:Vpc` key, so it's granted only on security groups whose `Name` tag is one
+of the two Terraform creates (`<env>-rds-postgresql-sg`,
+`<env>-erd-workspace-efs-sg`).
 
 ## Why this had to be two identities in the first place
 

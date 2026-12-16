@@ -51,6 +51,8 @@ resource "aws_security_group" "efs" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
+  # With network.vpc_id, scripts/self-deploy.sh allows ec2:DeleteTags only
+  # on this Name: keep the two in step.
   tags = { Name = "${var.env}-erd-workspace-efs-sg", managed = "Terraform" }
 }
 

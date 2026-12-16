@@ -223,8 +223,11 @@ if [[ -n "${CLIENT_VPC_ID}" ]]; then
   # VPCNetworking and LoadBalancerCleanup become read-only (Describe*, the
   # wildcard because IAM caps a policy at 6144 characters); the statements
   # after them add back the writes that are needed, scoped.
+  # ec2:DeleteTags has no ec2:Vpc condition key, so it's scoped to the two
+  # security groups Terraform creates by their Name tags instead.
   jq --arg vpc "arn:aws:ec2:${REGION}:ACCOUNT_ID:vpc/${CLIENT_VPC_ID}" \
-    --arg ec2 "arn:aws:ec2:${REGION}:ACCOUNT_ID" --arg cluster "${CLUSTER_FULL_NAME}" '
+    --arg ec2 "arn:aws:ec2:${REGION}:ACCOUNT_ID" --arg cluster "${CLUSTER_FULL_NAME}" \
+    --arg env "${ENV_VALUE}" '
     .Statement |= map(
       if .Sid == "VPCNetworking" then .Sid = "VPCRead" | .Action = ["ec2:Describe*"]
       elif .Sid == "LoadBalancerCleanup" then .Sid = "LBRead" | .Action = ["elasticloadbalancing:Describe*"]
@@ -239,6 +242,8 @@ if [[ -n "${CLIENT_VPC_ID}" ]]; then
           "ec2:RevokeSecurityGroupIngress", "ec2:RevokeSecurityGroupEgress",
           "ec2:DeleteSecurityGroup", "ec2:CreateTags"
         ], Resource: "\($ec2):security-group/*", Condition: { ArnEquals: { "ec2:Vpc": $vpc } } },
+      { Sid: "SGUntagOwn", Effect: "Allow", Action: "ec2:DeleteTags", Resource: "\($ec2):security-group/*",
+        Condition: { StringEquals: { "aws:ResourceTag/Name": ["\($env)-rds-postgresql-sg", "\($env)-erd-workspace-efs-sg"] } } },
       { Sid: "ENICreate", Effect: "Allow", Action: "ec2:CreateNetworkInterface", Resource: "\($ec2):network-interface/*" },
       { Sid: "ENIInClientVPC", Effect: "Allow", Action: ["ec2:CreateNetworkInterface", "ec2:DeleteNetworkInterface"],
         Resource: ["\($ec2):subnet/*", "\($ec2):security-group/*", "\($ec2):network-interface/*"],

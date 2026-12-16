@@ -18,6 +18,8 @@ resource "aws_security_group" "rds_sg" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
+  # With network.vpc_id, scripts/self-deploy.sh allows ec2:DeleteTags only
+  # on this Name: keep the two in step.
   tags = {
     Name    = "${var.env}-rds-postgresql-sg"
     managed = "Terraform"
