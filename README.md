@@ -61,7 +61,7 @@ if you leave those `REPLACE_ME`.
 
 By default the deploy creates its own VPC from `vpc_cidr` and the subnet
 CIDRs. To deploy into a VPC you already have, set `network` in your
-settings instead (the CIDR settings are then ignored):
+settings instead (the CIDR settings are then ignored and can be left out):
 
 ```hcl
 network = {

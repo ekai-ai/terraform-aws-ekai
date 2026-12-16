@@ -82,18 +82,31 @@ variable "route53_zone_id" {
 }
 
 variable "vpc_cidr" {
-  description = "CIDR block for the VPC"
+  description = "CIDR block for the VPC created here. Required unless network.vpc_id is set, and ignored then."
   type        = string
+  default     = null
+  validation {
+    condition     = var.vpc_cidr != null || var.network.vpc_id != null
+    error_message = "Set vpc_cidr, or network.vpc_id to use your own VPC."
+  }
 }
 
 variable "public_subnet_cidrs" {
-  description = "CIDR blocks for public subnets"
+  description = "CIDR blocks for the public subnets created here, one per AZ. Required unless network.vpc_id is set, and ignored then."
   type        = list(string)
+  default     = []
+  nullable    = false
 }
 
 variable "private_subnet_cidrs" {
-  description = "CIDR blocks for private subnets"
+  description = "CIDR blocks for the private subnets created here, one per AZ. Required unless network.vpc_id is set, and ignored then."
   type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition     = length(var.private_subnet_cidrs) > 0 || var.network.vpc_id != null
+    error_message = "Set private_subnet_cidrs and public_subnet_cidrs, or network.vpc_id to use your own VPC."
+  }
 }
 
 variable "network" {

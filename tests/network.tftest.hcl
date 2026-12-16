@@ -112,6 +112,42 @@ run "client_vpc_accepted" {
   }
 }
 
+run "client_vpc_needs_no_cidrs" {
+  command = plan
+
+  variables {
+    vpc_cidr             = null
+    public_subnet_cidrs  = []
+    private_subnet_cidrs = []
+    network = {
+      vpc_id             = "vpc-0123456789abcdef0"
+      private_subnet_ids = ["subnet-0000000000000000d", "subnet-0000000000000000e"]
+      public_subnet_ids  = ["subnet-0000000000000000a", "subnet-0000000000000000b"]
+    }
+  }
+}
+
+run "own_vpc_needs_vpc_cidr" {
+  command = plan
+
+  variables {
+    vpc_cidr = null
+  }
+
+  expect_failures = [var.vpc_cidr]
+}
+
+run "own_vpc_needs_subnet_cidrs" {
+  command = plan
+
+  variables {
+    public_subnet_cidrs  = []
+    private_subnet_cidrs = []
+  }
+
+  expect_failures = [var.private_subnet_cidrs]
+}
+
 run "vpc_needs_subnets" {
   command = plan
 
