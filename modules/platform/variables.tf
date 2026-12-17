@@ -169,34 +169,36 @@ variable "neo4j_storage_size" {
 }
 
 variable "neo4j_storage_class" {
-  description = "StorageClass for the Neo4j PVC (provisioned by the EBS CSI driver addon in 02-cluster)."
+  description = "StorageClass for the Neo4j PVC (provisioned by the EBS CSI driver addon in the cluster submodule)."
   type        = string
   default     = "gp3"
 }
 
 variable "neo4j_memory_request" {
-  type    = string
-  default = "2Gi"
+  description = "Memory request for the Neo4j pod."
+  type        = string
+  default     = "2Gi"
 }
 
 variable "neo4j_memory_limit" {
-  type    = string
-  default = "4Gi"
+  description = "Memory limit for the Neo4j pod."
+  type        = string
+  default     = "4Gi"
 }
 
 variable "neo4j_cpu_request" {
-  type    = string
-  default = "500m"
+  description = "CPU request for the Neo4j pod."
+  type        = string
+  default     = "500m"
 }
 
 variable "neo4j_cpu_limit" {
-  type    = string
-  default = "2"
+  description = "CPU limit for the Neo4j pod."
+  type        = string
+  default     = "2"
 }
 
-# ── Formerly read via `data "terraform_remote_state" "cluster"` / "bootstrap" ─
-# Wired automatically from module.cluster's / module.bootstrap's outputs by
-# the root module (see ../../main.tf) — nothing to set in tfvars for these.
+# ── From module.cluster / module.bootstrap, wired by the root module ─────────
 
 variable "oidc_issuer" {
   description = "OIDC issuer URL of the EKS cluster (sourced from the cluster submodule's output)"
@@ -218,9 +220,9 @@ variable "private_subnet_ids" {
   type        = list(string)
 }
 
-variable "vpc_cidr" {
-  description = "VPC CIDR block (sourced from the cluster submodule's output) -- used to scope the EFS security group's NFS ingress, same pattern as modules/rds's Postgres ingress."
-  type        = string
+variable "workload_cidrs" {
+  description = "CIDRs the EFS security group accepts NFS from (sourced from the bootstrap submodule's output) -- the VPC's CIDR, or the private subnets' with network.vpc_id. Same as modules/rds's Postgres ingress."
+  type        = list(string)
 }
 
 variable "eks_cluster_name" {

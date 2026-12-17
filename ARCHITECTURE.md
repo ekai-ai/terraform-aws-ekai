@@ -108,7 +108,7 @@ env/
 scripts/
   self-deploy.sh            # IAM setup + both terraform applies, guided
   self-deploy-destroy.sh     # both terraform destroys + optional cleanup
-  init-state-backend.sh       # creates the S3 state bucket + both backend configs
+  init-state-backend.sh       # creates the S3 state bucket + both backend configs, copies the settings into it
   cleanup-vpc.sh / cleanup-aws-env.sh   # helpers used by the above
 ```
 
@@ -120,6 +120,40 @@ distribution. See the comments in `modules/cicd/main.tf` and each
 `"codebuild"`/`"github_actions"` values without them actually doing anything
 — those are Ekai-internal deployment paths and their supporting Terraform
 modules aren't included here.
+
+## Network
+
+`modules/bootstrap/network.tf` picks the VPC. With `network.vpc_id` unset it's
+`module.vpc` (`modules/vpc`: VPC, subnets, one NAT gateway), as it always
+was; with it set, `module.vpc` has no instance and `module.existing_vpc`
+looks up the client's VPC and subnets with data sources. Both give bootstrap
+the same outputs (VPC ID and CIDR, subnet IDs), so nothing after it knows the
+difference, with one exception: `workload_cidrs`, what the RDS and EFS
+security groups accept connections from, is the VPC's CIDR for a VPC created
+here and the private subnets' CIDRs for a client's (which can be large and
+shared).
+
+`module.existing_vpc` creates nothing. Its postconditions and output
+preconditions fail the plan when a subnet is in another VPC, two private
+subnets share an AZ (EFS: one mount target per AZ), an AZ has no public
+subnet, or DNS support or hostnames are off. A `check` block warns when the
+private subnets have too few free addresses for `ceil(mode_max_size × 1.5)`
+nodes at the instance type's ENIs × addresses per ENI, plus RDS, EFS and
+EKS. Only a warning: on an existing install the free count already leaves
+out what the install holds. `preflight.sh` fails on it only before the
+cluster exists.
+
+`module.vpc` used to have no `count`; the `moved` block in `network.tf` keeps
+existing installs' state where it was, so they plan no changes. Changing
+`network` on an existing install replaces the cluster and the database: it's
+for new installs.
+
+Destroy runs `scripts/cleanup-vpc.sh` (VPC-wide deletes) only when the env's
+state holds `modules/vpc`'s `aws_vpc`, i.e. the VPC is one Terraform created.
+With `network.vpc_id` set, or when the state can't be read, it only lists
+what this cluster's controllers left behind. `cleanup-vpc.sh` itself also
+refuses a VPC without the `Name=<env>-vpc` / `ManagedBy=Terraform` tags
+`modules/vpc` sets.
 
 ## Variable reference
 
@@ -140,7 +174,7 @@ everything else lives in only one.
 | `argocd_ingress_host` | `null` → `argocd.<dns_zone>` | ArgoCD's hostname / the ArgoCD provider's connection target |
 | `cicd_provider` | `"none"` | `"none"` (supported) / `"codebuild"` / `"github_actions"` (not functional here) |
 
-### Bootstrap submodule (Route53 zone + ACM certificate + VPC)
+### Bootstrap submodule (Route53 zone + TLS certificate + VPC)
 
 | Variable | Default | What it controls |
 |---|---|---|
@@ -150,6 +184,23 @@ everything else lives in only one.
 | `vpc_cidr` | — (required) | CIDR block for the VPC |
 | `public_subnet_cidrs` | — (required) | Public subnet CIDRs (ALB + NAT gateway) |
 | `private_subnet_cidrs` | — (required) | Private subnet CIDRs (EKS nodes + RDS) — must be the same length as `public_subnet_cidrs`, see the validation error message if not |
+| `network` | `{}` → create the VPC | Your own VPC instead: `vpc_id`, `private_subnet_ids`, `public_subnet_ids`, all or none. See "Network" below |
+| `tls` | `{}` → `source = "acm"` | Where the ALBs' certificate comes from: `"acm"` (ACM-issued, DNS-validated, auto-renewed), `"acm_arn"` (`acm_certificate_arn`, yours, same account and region), `"file"` (your PEM files imported into ACM). See below |
+| `tls_certificate` | `null` | PEM content for `tls.source = "file"` when using the module directly (`certificate_pem`, `private_key_pem`, optional `certificate_chain_pem`). `examples/self-deploy/root` reads it from `tls.cert_file`/`key_file`/`chain_file` |
+
+**TLS.** Every source ends up as one ACM certificate ARN, the bootstrap
+submodule's `ssl_certificate_arn` output, which the ArgoCD ingress and the
+app chart's ingress (via the cicd apply's remote state read) put on their
+ALB listeners. Only `"acm"` creates the certificate, its Route53 validation
+records and the validation wait; installs from before `tls` existed keep
+those resources through `moved` blocks, so upgrading plans no changes.
+`"file"` imports with `aws_acm_certificate` (`certificate_body` is the first
+certificate in `cert_file`, `certificate_chain` the rest plus `chain_file`),
+so the private key is in state, and a `check` block warns when the
+certificate is within 30 days of expiry. `"acm_arn"` is checked for format
+and region at plan time; whether it's issued, unexpired and covers the
+hostnames is checked by `preflight.sh` (the AWS provider has no data source
+that reads a certificate by ARN).
 
 ### Cluster submodule (IAM, EKS, RDS, OIDC provider)
 

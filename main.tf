@@ -1,42 +1,17 @@
 # ──────────────────────────────────────────────────────────────────────────────
-# Root module — composes 3 of the 4 submodules (bootstrap, cluster, platform)
-# that used to be 4 separate root modules chained via `terraform_remote_state`,
-# each with its own S3 backend/state. Now: one apply, one state for these 3;
-# module outputs wire submodule-to-submodule directly instead of remote-state
-# reads.
+# Root module: bootstrap, cluster and platform in one apply and one state.
 #
-# The 4th submodule (cicd) is deliberately NOT included here — it stays a
-# separate apply/state at ../cicd/, reading THIS config's outputs via
-# `data "terraform_remote_state"` (see ../cicd/main.tf). Why: this root's
-# provider "kubernetes"/"helm"/"kubectl" blocks below can safely be configured
-# from module.cluster's own same-apply outputs (cluster_endpoint/cluster_ca)
-# because their `exec` block defers actual authentication until first use —
-# a deliberately-supported escape hatch, and the same pattern the source
-# codebase's own 02-cluster layer already relied on. The ArgoCD Terraform
-# provider (argoproj-labs/argocd) has no equivalent mechanism: its `password`
-# field is read eagerly, so it can only be set from a value Terraform already
-# knows before apply — i.e. a remote_state read against an already-completed
-# apply, never a same-apply managed-resource attribute (module.platform's
-# freshly-generated argocd_admin_password_plaintext). That's the one boundary
-# where the "single combined apply" simplification genuinely does not work,
-# so it stays split here, mirroring the original 4-layer design for exactly
-# this one seam.
+# cicd stays a separate apply (../cicd/) because the ArgoCD provider reads its
+# password eagerly, so it can't take a value generated in the same apply. The
+# kubernetes/helm/kubectl providers can, since their exec auth is deferred.
 #
-# Apply order matches the original layer order (01 → 02 → 03); depends_on on
-# each module block enforces it explicitly since Terraform can't always infer
-# full ordering from the module.X.Y references alone (some resources inside a
-# submodule, e.g. the kubernetes/helm/kubectl-backed ones, don't reference
-# upstream outputs directly — they rely on the *provider* configuration at
-# root already pointing at a live cluster).
+# depends_on on each module enforces the order: some resources only rely on
+# the provider configuration pointing at a live cluster, not on outputs.
 # ──────────────────────────────────────────────────────────────────────────────
 
 locals {
-  # Derived from env unless explicitly overridden -- so two self-service
-  # deployments in the same AWS account never collide on the same Secrets
-  # Manager secret name. Must match ../cicd/main.tf's own derivation of the
-  # same value exactly (cicd is a separate apply/state and creates the
-  # secret; this root only needs the same name to scope ESO's IRSA read
-  # access to it).
+  # Must match ../cicd/main.tf's derivation: cicd creates the secret, this
+  # root scopes ESO's read access to it.
   customer_secret_name = coalesce(var.customer_secret_name, "ekai-${var.env}")
 }
 
@@ -51,6 +26,14 @@ module "bootstrap" {
   public_subnet_cidrs  = var.public_subnet_cidrs
   private_subnet_cidrs = var.private_subnet_cidrs
   eks_cluster_name     = var.eks_cluster_name
+  tls                  = var.tls
+  tls_certificate      = var.tls_certificate
+
+  # The client's own VPC, when set; the rest is for its free-address check.
+  network       = var.network
+  node_instance = var.node_instance
+  node_max_size = var.mode_max_size
+  rds_multi_az  = var.multi_az
 }
 
 module "cluster" {
@@ -76,11 +59,11 @@ module "cluster" {
   cicd_provider           = var.cicd_provider
   eks_public_access_cidrs = var.eks_public_access_cidrs
 
-  # formerly `data "terraform_remote_state" "bootstrap"` in 02-cluster/main.tf
   vpc_id             = module.bootstrap.vpc_id
   vpc_cidr           = module.bootstrap.vpc_cidr
   private_subnet_ids = module.bootstrap.private_subnet_ids
   public_subnet_ids  = module.bootstrap.public_subnet_ids
+  workload_cidrs     = module.bootstrap.workload_cidrs
 }
 
 module "platform" {
@@ -118,12 +101,11 @@ module "platform" {
   neo4j_cpu_request                = var.neo4j_cpu_request
   neo4j_cpu_limit                  = var.neo4j_cpu_limit
 
-  # formerly `data "terraform_remote_state" "cluster"` / "bootstrap" in 03-platform/main.tf
   oidc_issuer         = module.cluster.oidc_issuer
   public_subnet_ids   = module.cluster.public_subnet_ids
   private_subnet_ids  = module.cluster.private_subnet_ids
   vpc_id              = module.cluster.vpc_id
-  vpc_cidr            = module.cluster.vpc_cidr
+  workload_cidrs      = module.bootstrap.workload_cidrs
   eks_cluster_name    = module.cluster.eks_cluster_name
   node_group_asg_name = module.cluster.node_group_asg_name
   ssl_certificate_arn = module.bootstrap.ssl_certificate_arn
