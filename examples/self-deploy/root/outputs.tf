@@ -145,3 +145,8 @@ output "erd_workspace_efs_access_point_id" {
   description = "ERD workspace EFS access point ID (enable_erd_efs only). Read by the cicd module to build the ekai-saas chart's erd.workspace.efs values."
   value       = module.infra.erd_workspace_efs_access_point_id
 }
+
+output "ecr_mirror_registry" {
+  description = "Private registry path that mirrors public.ecr.aws, or \"\" when enable_ecr_mirror = false."
+  value       = module.infra.ecr_mirror_registry
+}

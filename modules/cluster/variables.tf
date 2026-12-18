@@ -139,3 +139,15 @@ variable "workload_cidrs" {
   description = "CIDRs the RDS security group accepts PostgreSQL from (sourced from the bootstrap submodule's output): the VPC's CIDR, or the private subnets' with network.vpc_id."
   type        = list(string)
 }
+
+variable "enable_ecr_mirror" {
+  description = "Create a private ECR pull-through cache that mirrors public.ecr.aws in this account and region."
+  type        = bool
+  default     = false
+}
+
+variable "ecr_mirror_prefix" {
+  description = "Repository prefix of the private ECR mirror. Null uses \"<env>-ekai-public\"."
+  type        = string
+  default     = null
+}
