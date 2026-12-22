@@ -76,6 +76,9 @@ module "cicd" {
   public_subnet_ids   = data.terraform_remote_state.combined.outputs.public_subnet_ids
   oidc_issuer         = data.terraform_remote_state.combined.outputs.oidc_issuer
 
+  # try(): states written before enable_ecr_mirror existed have no such output.
+  ecr_mirror_registry = try(data.terraform_remote_state.combined.outputs.ecr_mirror_registry, "")
+
   # formerly `data "terraform_remote_state" "platform"` in the original
   # 04-cicd/main.tf
   argocd_admin_password_plaintext = data.terraform_remote_state.combined.outputs.argocd_admin_password_plaintext

@@ -87,6 +87,8 @@ module "infra" {
   backup_retention_period          = var.backup_retention_period
   multi_az                         = var.multi_az
   eks_public_access_cidrs          = var.eks_public_access_cidrs
+  enable_ecr_mirror                = var.enable_ecr_mirror
+  ecr_mirror_prefix                = var.ecr_mirror_prefix
   argocd_namespace                 = var.argocd_namespace
   argocd_admin_password_hashed     = var.argocd_admin_password_hashed
   eso_chart_version                = var.eso_chart_version

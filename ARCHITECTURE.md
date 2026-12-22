@@ -219,6 +219,8 @@ that reads a certificate by ARN).
 | `backup_retention_period` | — (required) | Days to retain automated RDS backups |
 | `multi_az` | — (required) | RDS Multi-AZ — roughly doubles cost when `true` |
 | `eks_public_access_cidrs` | `["0.0.0.0/0"]` | CIDRs allowed to reach the EKS public API endpoint |
+| `enable_ecr_mirror` | `false` | Creates a private ECR pull-through cache of `public.ecr.aws`, and the cicd apply pulls app images from it. See "Private ECR mirror" below |
+| `ecr_mirror_prefix` | `null` → `"<env>-ekai-public"` | Repository prefix of the mirror, 2 to 30 characters, unique per account and region |
 
 ### Platform submodule (ALB controller, Cluster Autoscaler, ESO, Redis, Neo4j, ArgoCD, KEDA, Reloader)
 
@@ -263,6 +265,36 @@ that reads a certificate by ARN).
 | `helm_chart_version` | `"*"` | Chart version — `"*"` auto-tracks latest via ArgoCD, no apply needed per release |
 | `ekai_namespace` | — (required) | Kubernetes namespace for the app's services |
 | `existing_ecr_base_url` | `null` | Where container images are pulled from — also the chart's `imageRegistry` |
+
+### Private ECR mirror
+
+If you set `enable_ecr_mirror = true`, the combined apply creates an ECR
+pull-through cache rule (an ECR rule that copies images from an upstream
+registry on first pull). The upstream is `public.ecr.aws`, which needs no
+credentials. The node role gets `ecr:BatchImportUpstreamImage` and
+`ecr:CreateRepository` on the mirror repositories, because the first pull of
+each image creates its repository.
+
+The cicd apply reads the combined state's `ecr_mirror_registry` output. It
+then sets the chart's `imageRegistry` and the secret's `AWS_ECR_REGISTRY` to
+`<account>.dkr.ecr.<region>.amazonaws.com/<prefix>/<namespace>`, where
+`<namespace>` is the part of `existing_ecr_base_url` after `public.ecr.aws/`.
+The plan fails if `existing_ecr_base_url` is not a `public.ecr.aws` path.
+ArgoCD Image Updater still watches `public.ecr.aws` for new digests, but with
+the mirror on it writes only each service's `image.tag` (`latest@sha256:...`).
+It does not write `image.repository`, because the chart prefers that value
+over `imageRegistry`. The mirror keeps the upstream digest, so the pinned
+image resolves through the mirror.
+The Helm chart itself is still pulled from `helm_chart_repo_url`.
+
+To turn the mirror on for an existing install, run the combined apply, then
+the cicd apply. The customer secret ignores later changes, so
+`AWS_ECR_REGISTRY` keeps its old value on an existing install. Use
+`secret_value_overrides` or edit the secret if the app needs the new value.
+
+ECR creates the cached repositories, not Terraform, so `terraform destroy`
+leaves them. With the default prefix, `scripts/cleanup-aws-env.sh` deletes
+them with the other `<env>-*` repositories.
 
 ### `cicd/variables.tf` — not functional in this distribution
 

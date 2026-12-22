@@ -80,3 +80,9 @@ variable "env" {
   description = "Environment name (e.g., dev, test, prod)"
   type        = string
 }
+
+variable "image_updater_write_repository" {
+  description = "Whether ArgoCD Image Updater writes each service's image.repository. False when the private ECR mirror is on, so that the chart's imageRegistry (the mirror) stays in use and only the digest tag changes."
+  type        = bool
+  default     = true
+}

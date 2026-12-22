@@ -19,6 +19,8 @@ locals {
     profile-worker  = "erd.profileWorker"
   }
 
+  # With the mirror on, write the repository to an unused value: the chart
+  # prefers image.repository over imageRegistry (the mirror).
   image_updater_annotations = var.source_type != "helm" ? {} : merge(
     {
       # ":latest" is required here, not optional -- the "digest" strategy
@@ -32,7 +34,7 @@ locals {
     merge([
       for alias, path in local.image_updater_images : {
         "argocd-image-updater.argoproj.io/${alias}.update-strategy" = "digest"
-        "argocd-image-updater.argoproj.io/${alias}.helm.image-name" = "${path}.image.repository"
+        "argocd-image-updater.argoproj.io/${alias}.helm.image-name" = var.image_updater_write_repository ? "${path}.image.repository" : "${path}.image.upstreamRepository"
         "argocd-image-updater.argoproj.io/${alias}.helm.image-tag"  = "${path}.image.tag"
       }
     ]...)

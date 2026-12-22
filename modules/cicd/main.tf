@@ -227,7 +227,7 @@ locals {
     USE_MINIO                   = "false"
     AWS_REGION                  = var.region
     AWS_REGISTRY_REGION         = var.region
-    AWS_ECR_REGISTRY            = var.existing_ecr_base_url
+    AWS_ECR_REGISTRY            = local.image_registry
     SES_AWS_REGION              = var.region
     NODE_ENV                    = "production"
     ENVIRONMENT                 = "production"
@@ -307,7 +307,20 @@ resource "aws_secretsmanager_secret_version" "customer" {
       condition     = var.existing_ecr_base_url != null && var.existing_ecr_base_url != "" && var.helm_chart_repo_url != ""
       error_message = "cicd_provider = \"none\" requires existing_ecr_base_url and helm_chart_repo_url to both be set."
     }
+    precondition {
+      condition     = var.ecr_mirror_registry == "" || startswith(local.ecr_base_url, "public.ecr.aws/")
+      error_message = "enable_ecr_mirror = true requires existing_ecr_base_url to be a public.ecr.aws/<namespace> path, because the private ECR mirror only caches public.ecr.aws."
+    }
   }
+}
+
+locals {
+  ecr_base_url = var.existing_ecr_base_url == null ? "" : var.existing_ecr_base_url
+  image_registry = (
+    var.ecr_mirror_registry != ""
+    ? "${var.ecr_mirror_registry}/${trimprefix(local.ecr_base_url, "public.ecr.aws/")}"
+    : local.ecr_base_url
+  )
 }
 
 # Every field from the ekai-saas chart's example-values.yaml, sourced from
@@ -317,7 +330,7 @@ locals {
   self_service_helm_values = local.self_service ? yamlencode({
     namespace          = var.ekai_namespace
     dnsZone            = var.dns_zone
-    imageRegistry      = var.existing_ecr_base_url
+    imageRegistry      = local.image_registry
     imageTag           = var.image_tag
     secretName         = var.customer_secret_name
     serviceAccountName = var.shared_service_account_name
@@ -555,6 +568,8 @@ module "ekai_CD" {
   helm_repo_url      = var.helm_chart_repo_url
   helm_chart_version = var.helm_chart_version
   helm_values        = local.self_service_helm_values
+
+  image_updater_write_repository = var.ecr_mirror_registry == ""
 
   depends_on = [
     kubectl_manifest.external_secret,

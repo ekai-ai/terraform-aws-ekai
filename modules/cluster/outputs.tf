@@ -84,3 +84,8 @@ output "region" {
   description = "AWS region"
   value       = var.region
 }
+
+output "ecr_mirror_registry" {
+  description = "Private registry path that mirrors public.ecr.aws (\"<account>.dkr.ecr.<region>.amazonaws.com/<prefix>\"), or \"\" when enable_ecr_mirror = false."
+  value       = var.enable_ecr_mirror ? "${data.aws_caller_identity.current.account_id}.dkr.ecr.${var.region}.${data.aws_partition.current.dns_suffix}/${aws_ecr_pull_through_cache_rule.public_mirror[0].ecr_repository_prefix}" : ""
+}

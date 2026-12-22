@@ -58,6 +58,8 @@ module "cluster" {
   secrets_name            = var.secrets_name
   cicd_provider           = var.cicd_provider
   eks_public_access_cidrs = var.eks_public_access_cidrs
+  enable_ecr_mirror       = var.enable_ecr_mirror
+  ecr_mirror_prefix       = var.ecr_mirror_prefix
 
   vpc_id             = module.bootstrap.vpc_id
   vpc_cidr           = module.bootstrap.vpc_cidr
